@@ -24,6 +24,7 @@
 		clientsEnabled: null, // null: not known yet
 		editFields: { hostname: { type: 'text', name: 'Hostname', required: true } },
 		sort: { key: 'status', dir: 1 },
+		newestAgents: {},
 		showOffline: (() => { try { return localStorage.getItem('tunnelout-offline') === '1'; } catch (e) { return false; } })(),
 		editorData: {},
 		errorFromRefresh: false,
@@ -462,6 +463,38 @@
 		return rows;
 	}
 
+	// parseAgent splits a User-Agent like "tunnelout/1.1.0" into its name and version numbers.
+	function parseAgent(agent) {
+		const m = /^([\w.-]+)\/v?(\d+(?:\.\d+)*)/.exec(agent || '');
+		return m ? { name: m[1], version: m[2], parts: m[2].split('.').map(Number) } : null;
+	}
+
+	function compareVersions(a, b) {
+		for (let i = 0; i < Math.max(a.length, b.length); i++) {
+			const d = (a[i] || 0) - (b[i] || 0);
+			if (d) return d;
+		}
+		return 0;
+	}
+
+	// newestAgents maps each client program name to the newest version among the connected
+	// tunnels: a tunnel below it runs an old client. No list of releases to keep up to date.
+	function newestAgents(rows) {
+		const newest = {};
+		for (const r of rows) {
+			const a = parseAgent(r.agent);
+			if (a && (!newest[a.name] || compareVersions(a.parts, newest[a.name].parts) > 0)) newest[a.name] = a;
+		}
+		return newest;
+	}
+
+	// outdatedBy returns the newer version a row's client is behind, or ''.
+	function outdatedBy(r) {
+		const a = parseAgent(r.agent);
+		const n = a && state.newestAgents[a.name];
+		return n && compareVersions(a.parts, n.parts) < 0 ? n.version : '';
+	}
+
 	function sortRows(rows, columns) {
 		const col = columns.find((c) => c.key === state.sort.key) || columns[0];
 		const dir = state.sort.dir;
@@ -495,7 +528,10 @@
 		let rows = tunnelRows();
 		const online = rows.filter((r) => r.online).length;
 		const offline = rows.length - online;
-		$('#tunnelCount').textContent = offline ? `${online} online · ${offline} offline` : `${online} online`;
+		state.newestAgents = newestAgents(rows);
+		const old = rows.filter((r) => outdatedBy(r)).length;
+		$('#tunnelCount').textContent = [`${online} online`, offline ? `${offline} offline` : '', old ? `${old} on an old client` : '']
+			.filter(Boolean).join(' · ');
 
 		if (query) rows = rows.filter((r) => [r.name, r.ip, r.agent].some((v) => String(v || '').toLowerCase().includes(query)));
 		sortRows(rows, tunnelColumns);
@@ -522,6 +558,16 @@
 		$('tbody', table).replaceChildren(...out);
 	}
 
+	function agentCell(r, query) {
+		const newer = outdatedBy(r);
+		const td = el('td', { class: 'hide-sm dim', title: r.agent }, r.agent ? withMark(r.agent, query) : '—');
+		if (newer) {
+			td.title = `${r.agent}: other clients already run version ${newer}`;
+			td.append(' ', el('span', { class: 'badge warn', text: 'update' }));
+		}
+		return td;
+	}
+
 	function tunnelRow(r, query) {
 		const name = r.online
 			? el('a', { class: 'name', href: tunnelPath(r.name), title: 'Show this tunnel', on: { click: (e) => { e.preventDefault(); navigate(tunnelPath(r.name)); } } }, withMark(r.name, query))
@@ -535,7 +581,7 @@
 			el('td', null, el('span', { class: 'dot' + (r.online ? ' on' : ''), title: r.online ? 'Online' : 'Offline (reserved, not connected)' })),
 			el('td', null, name),
 			el('td', null, r.online ? ipNode(r.ip, query) : '—'),
-			el('td', { class: 'hide-sm dim', title: r.agent }, r.agent ? withMark(r.agent, query) : '—'),
+			agentCell(r, query),
 			el('td', { class: 'num' }, r.sockets === null ? '—' : fmtNum(r.sockets)),
 			el('td', { class: 'num hide-sm' }, r.requests === null ? '—' : fmtNum(r.requests)),
 			el('td', { class: 'num' }, r.uptime === null ? '—' : fmtDuration(r.uptime)),

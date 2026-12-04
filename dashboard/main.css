@@ -506,6 +506,10 @@ code, .mono { font-family: var(--mono); font-size: 0.92em; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 
 #editorList { display: flex; flex-direction: column; min-height: 0; }
+/* on a desktop the client list does not take the whole screen; it scrolls inside */
+@media (min-width: 701px) {
+	#clientEditor { max-height: min(75vh, 760px); }
+}
 #editorList .toolbar { padding: 12px 20px; border-bottom: 1px solid var(--border); }
 #editorList .toolbar .btn { margin-left: auto; }
 
