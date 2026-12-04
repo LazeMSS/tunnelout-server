@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"io"
 	"io/fs"
 	"mime"
@@ -70,6 +71,9 @@ func (s *Server) serveDashFile(w http.ResponseWriter, r *http.Request, name stri
 
 	if ext == ".html" || ext == ".htm" {
 		data = []byte(s.htmlReplacer(string(data)))
+		w.Header().Set("Content-Security-Policy", dashCSP(name))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status)
@@ -79,12 +83,25 @@ func (s *Server) serveDashFile(w http.ResponseWriter, r *http.Request, name stri
 	return true
 }
 
+// dashCSP is the Content-Security-Policy for a dashboard HTML page. The dashboard runs only
+// its own script and styles; the error pages carry their style inline and run no script.
+// Images may come from anywhere, since the logo and favicons are configurable URLs.
+func dashCSP(name string) string {
+	style := "'self'"
+	if name != "index.html" {
+		style = "'unsafe-inline'"
+	}
+	return "default-src 'none'; script-src 'self'; style-src " + style + "; img-src 'self' data: https: http:; " +
+		"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+}
+
+// htmlReplacer fills in the site placeholders, HTML-escaped: they land in text and attributes.
 func (s *Server) htmlReplacer(content string) string {
 	return strings.NewReplacer(
-		"_LOGOURL_", s.cfg.LogoURL,
-		"_SITETITLE_", s.cfg.SiteTitle,
-		"_FAVICONPNG_", s.cfg.SiteFaviconPNG,
-		"_FAVICON_", s.cfg.SiteFavicon,
+		"_LOGOURL_", html.EscapeString(s.cfg.LogoURL),
+		"_SITETITLE_", html.EscapeString(s.cfg.SiteTitle),
+		"_FAVICONPNG_", html.EscapeString(s.cfg.SiteFaviconPNG),
+		"_FAVICON_", html.EscapeString(s.cfg.SiteFavicon),
 	).Replace(content)
 }
 

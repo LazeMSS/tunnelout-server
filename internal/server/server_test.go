@@ -492,6 +492,17 @@ func TestDashboardAndClientsAPI(t *testing.T) {
 	if body := readBody(t, resp); resp.StatusCode != 200 || !strings.Contains(body, "MyTitle") || strings.Contains(body, "_LOGOURL_") {
 		t.Fatalf("dash: %d", resp.StatusCode)
 	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("dash CSP: %q", csp)
+	}
+	resp = e.do("GET", testDomain, "/dashboard/nope/", nil, nil)
+	if body := readBody(t, resp); resp.StatusCode != 401 || strings.Contains(body, "<script") || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "style-src 'unsafe-inline'") {
+		t.Fatalf("401 page: %d %q", resp.StatusCode, resp.Header.Get("Content-Security-Policy"))
+	}
+	resp = e.do("GET", testDomain, "/dashboard/theme.js", admin, nil)
+	if readBody(t, resp); resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/javascript") {
+		t.Fatalf("theme.js: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
 	resp = e.do("GET", testDomain, "/dashboard/main.js", admin, nil)
 	if readBody(t, resp); resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/javascript") {
 		t.Fatalf("main.js: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
