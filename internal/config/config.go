@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	Version     = "0.6.0-go"
+	Version     = "1.0.0"
 	PackageName = "tunnelout-server"
 	// ServerHeader is sent when a tunnel is created; existing clients validate against it,
 	// so it must stay identical to what the node server sent.

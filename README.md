@@ -14,6 +14,17 @@ GOOS=linux GOARCH=amd64 go build -o tunnelout-server .
 
 The result is a single static binary with no runtime dependencies.
 
+## Running it as a service
+
+Put the `tunnelout-server` binary in the repository folder (next to `startserver.sh`). Configure it with
+`.env`, which has every option commented out with an example. `startserver.sh` checks that the cert and
+clients files can be read and then starts the binary. `tunneloutserver.service` is a systemd unit that runs
+`startserver.sh`. Adjust the path and user in it.
+
+Upgrading from the node.js version: build the binary, put it in place, and restart the service. The `.env`
+and the clients file are used as they are. The node.js version is kept on the `legacy-node` branch and the
+`v0.6-node` tag.
+
 ## Dashboard
 
 The `dashboard/` folder is embedded in the binary. If a `dashboard/` folder exists in the working directory
