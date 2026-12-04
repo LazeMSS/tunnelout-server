@@ -76,6 +76,8 @@ func New(cfg *config.Config, dash fs.FS) (*Server, error) {
 		TLSConfig:  s.tlsConfig,
 		Debug:      cfg.Debug,
 		IPCheck:    ipCheck,
+		IPBits4:    cfg.TunnelIPPrefix4,
+		IPBits6:    cfg.TunnelIPPrefix6,
 		ListenHost: tunnelListenHost(cfg.IPAddress),
 	})
 	if err != nil {

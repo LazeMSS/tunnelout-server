@@ -116,19 +116,25 @@ func TestAgentIPCheck(t *testing.T) {
 	cases := []struct {
 		name     string
 		allowed  string
+		bits4    int
 		check    IPCheck
 		accepted bool
 	}{
-		{"enforce rejects another ip", "10.9.9.9", IPCheckEnforce, false},
-		{"enforce accepts the tunnel's ip", "127.0.0.1", IPCheckEnforce, true},
-		{"enforce accepts the tunnel's ip mapped to ipv6", "::ffff:127.0.0.1", IPCheckEnforce, true},
-		{"log accepts another ip", "10.9.9.9", IPCheckLog, true},
-		{"off accepts another ip", "10.9.9.9", IPCheckOff, true},
+		{"enforce rejects another ip", "10.9.9.9", 0, IPCheckEnforce, false},
+		{"enforce accepts the tunnel's ip", "127.0.0.1", 0, IPCheckEnforce, true},
+		{"enforce accepts the tunnel's ip mapped to ipv6", "::ffff:127.0.0.1", 0, IPCheckEnforce, true},
+		{"log accepts another ip", "10.9.9.9", 0, IPCheckLog, true},
+		{"off accepts another ip", "10.9.9.9", 0, IPCheckOff, true},
+		// the test sockets come from 127.0.0.1
+		{"enforce accepts the same /24", "127.0.0.9", 24, IPCheckEnforce, true},
+		{"enforce accepts the same /16", "127.0.200.9", 16, IPCheckEnforce, true},
+		{"enforce rejects outside the /16", "127.1.0.1", 16, IPCheckEnforce, false},
+		{"enforce with /32 means the address only", "127.0.0.9", 32, IPCheckEnforce, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: 2,
-				AllowedIP: netip.MustParseAddr(tc.allowed), IPCheck: tc.check})
+				AllowedIP: netip.MustParseAddr(tc.allowed), AllowedBits4: tc.bits4, IPCheck: tc.check})
 			port, err := a.Listen()
 			if err != nil {
 				t.Fatal(err)
@@ -295,5 +301,33 @@ func TestAgentAcquireSkipsDeadSocket(t *testing.T) {
 	alive.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := alive.Read(buf); err != nil {
 		t.Fatalf("Acquire returned the dead socket: %v", err)
+	}
+}
+
+func TestAllowedNet(t *testing.T) {
+	cases := []struct {
+		ip           string
+		bits4, bits6 int
+		want         string
+	}{
+		{"37.97.11.18", 16, 48, "37.97.0.0/16"},
+		{"37.97.11.18", 24, 48, "37.97.11.0/24"},
+		{"37.97.11.18", 0, 48, "37.97.11.18/32"},
+		{"37.97.11.18", 40, 48, "37.97.11.18/32"},
+		{"2001:db8:1:2::5", 16, 48, "2001:db8:1::/48"},
+		{"2001:db8:1:2::5", 16, 0, "2001:db8:1:2::5/128"},
+	}
+	for _, tc := range cases {
+		got := allowedNet(netip.MustParseAddr(tc.ip), tc.bits4, tc.bits6)
+		if got.String() != tc.want {
+			t.Errorf("allowedNet(%s, %d, %d) = %s, want %s", tc.ip, tc.bits4, tc.bits6, got, tc.want)
+		}
+	}
+	if p := allowedNet(netip.Addr{}, 16, 48); p.IsValid() {
+		t.Errorf("an invalid ip gave %s", p)
+	}
+	// 37.97.53.127 was seen in production next to 37.97.11.18: one NAT pool
+	if !allowedNet(netip.MustParseAddr("37.97.11.18"), 16, 48).Contains(netip.MustParseAddr("37.97.53.127")) {
+		t.Error("/16 does not cover the NAT pool seen in production")
 	}
 }

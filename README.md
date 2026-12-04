@@ -51,6 +51,10 @@ flags (`./tunnelout-server -h`). Real environment variables win over `.env.local
   could join its socket pool and receive its requests. Sockets from another IP than the one that opened the
   tunnel are logged (`log`, the default: "socket from unexpected IP"), rejected (`true`) or ignored
   (`false`). Run with `log` first and check the log before you switch to `true`.
+  Sockets from the same network as the tunnel's address count as the client's own: some ISPs' NAT sends
+  connections out from several addresses (a whole /16 has been seen). The network size is
+  `TO_TUNNEL_IP_PREFIX4` / `--tunnel-ip-prefix4` (default 16) and `TO_TUNNEL_IP_PREFIX6` /
+  `--tunnel-ip-prefix6` (default 48); 32 and 128 mean the address itself.
 - **Freed tunnel ports are not reused at once**: a tunnel's port stays out of use for 5 minutes after the
   tunnel is removed, so a client that still dials its old port cannot join another client's tunnel. This
   only covers ports freed while the server runs, not across a restart.

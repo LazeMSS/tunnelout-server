@@ -42,6 +42,11 @@ type AgentOptions struct {
 	// other addresses are handled. An invalid (zero) AllowedIP disables the check.
 	AllowedIP netip.Addr
 	IPCheck   IPCheck
+	// AllowedBits4 and AllowedBits6 widen the check to the /N network around AllowedIP, for
+	// clients behind a NAT that sends connections out from several addresses. 0 means the
+	// address itself.
+	AllowedBits4 int
+	AllowedBits6 int
 	// ports keeps recently freed tunnel ports out of use; nil means no quarantine.
 	ports     portFilter
 	OnOnline  func()
@@ -58,6 +63,7 @@ type TunnelAgent struct {
 	debug         bool
 	listenHost    string
 	allowedIP     netip.Addr
+	allowedNet    netip.Prefix
 	ipCheck       IPCheck
 	ports         portFilter
 
@@ -97,6 +103,7 @@ func NewTunnelAgent(opts AgentOptions) *TunnelAgent {
 		debug:         opts.Debug,
 		listenHost:    opts.ListenHost,
 		allowedIP:     opts.AllowedIP.Unmap(),
+		allowedNet:    allowedNet(opts.AllowedIP.Unmap(), opts.AllowedBits4, opts.AllowedBits6),
 		ipCheck:       opts.IPCheck,
 		ports:         opts.ports,
 		onOnline:      opts.OnOnline,
@@ -237,6 +244,26 @@ func (a *TunnelAgent) acceptLoop(ln net.Listener) {
 	}
 }
 
+// allowedNet is the /bits network around ip (bits4 for IPv4, bits6 for IPv6); with 0 bits or an
+// invalid ip it holds only ip itself.
+func allowedNet(ip netip.Addr, bits4, bits6 int) netip.Prefix {
+	if !ip.IsValid() {
+		return netip.Prefix{}
+	}
+	bits := bits6
+	if ip.Is4() {
+		bits = bits4
+	}
+	if bits <= 0 || bits > ip.BitLen() {
+		bits = ip.BitLen()
+	}
+	p, err := ip.Prefix(bits)
+	if err != nil {
+		return netip.PrefixFrom(ip, ip.BitLen())
+	}
+	return p
+}
+
 // ipAllowed applies the IP check to a newly accepted socket. It runs before the TLS
 // handshake, so a rejected socket costs nothing.
 func (a *TunnelAgent) ipAllowed(conn net.Conn) bool {
@@ -250,16 +277,20 @@ func (a *TunnelAgent) ipAllowed(conn net.Conn) bool {
 	if from == a.allowedIP {
 		return true
 	}
+	if a.allowedNet.Contains(from) {
+		a.logf("socket from %s, in the tunnel's network %s - accepted", from, a.allowedNet)
+		return true
+	}
 	if a.ipCheck == IPCheckLog {
-		log.Printf("[TunnelAgent:%s] socket from unexpected IP %s (tunnel opened from %s) - accepted; set TO_TUNNEL_IP_CHECK=true to reject",
-			a.clientID, from, a.allowedIP)
+		log.Printf("[TunnelAgent:%s] socket from unexpected IP %s, outside %s (tunnel opened from %s) - accepted; set TO_TUNNEL_IP_CHECK=true to reject",
+			a.clientID, from, a.allowedNet, a.allowedIP)
 		return true
 	}
 	a.mu.Lock()
 	a.rejected++
 	a.mu.Unlock()
 	// debug only: port scanners would otherwise fill the log
-	a.logf("rejected socket from unexpected IP %s (tunnel opened from %s)", from, a.allowedIP)
+	a.logf("rejected socket from unexpected IP %s, outside %s (tunnel opened from %s)", from, a.allowedNet, a.allowedIP)
 	return false
 }
 

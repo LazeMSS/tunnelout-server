@@ -39,6 +39,8 @@ type Config struct {
 	MaxClientConnections int    `json:"maxClientConnections"`
 	ClientOverride       bool   `json:"clientOverride"`
 	TunnelIPCheck        string `json:"tunnelIpCheck"` // log, true or false
+	TunnelIPPrefix4      int    `json:"tunnelIpPrefix4"`
+	TunnelIPPrefix6      int    `json:"tunnelIpPrefix6"`
 	APIKey               string `json:"-"`
 	DashboardUser        string `json:"dashboardUser,omitempty"`
 	DashboardPass        string `json:"-"`
@@ -130,6 +132,14 @@ func Parse(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	ipPrefix4Def, err := envInt("TO_TUNNEL_IP_PREFIX4", 16)
+	if err != nil {
+		return nil, err
+	}
+	ipPrefix6Def, err := envInt("TO_TUNNEL_IP_PREFIX6", 48)
+	if err != nil {
+		return nil, err
+	}
 	maxSockDef, err := envInt("TO_MAX_SOCKETS", 10)
 	if err != nil {
 		return nil, err
@@ -204,6 +214,10 @@ func Parse(args []string) (*Config, error) {
 	bindBool(&cfg.ClientOverride, "client-override", "co", clientOverrideDef, "Allow client to override assigned subdomain")
 	bindStr(&cfg.TunnelIPCheck, "tunnel-ip-check", "", envString("TO_TUNNEL_IP_CHECK", "log"),
 		"Tunnel sockets from another IP than the one that opened the tunnel: log (accept and log), true (reject) or false (accept)")
+	bindInt(&cfg.TunnelIPPrefix4, "tunnel-ip-prefix4", "", ipPrefix4Def,
+		"IP check: IPv4 sockets from the same /N network as the tunnel are accepted (32 = the same address only)")
+	bindInt(&cfg.TunnelIPPrefix6, "tunnel-ip-prefix6", "", ipPrefix6Def,
+		"IP check: IPv6 sockets from the same /N network as the tunnel are accepted (128 = the same address only)")
 	bindStr(&cfg.APIKey, "apikey", "ak", envString("TO_APIKEY", ""), "API key for x-api-key/Authorization header")
 	bindStr(&cfg.DashboardUser, "dashboard-user", "du", envString("TO_DASHBOARD_USER", ""), "Admin dashboard username")
 	bindStr(&cfg.DashboardPass, "dashboard-pass", "dp", envString("TO_DASHBOARD_PASS", ""), "Admin dashboard password")
@@ -258,6 +272,12 @@ func (c *Config) Validate() error {
 		c.TunnelIPCheck = "false"
 	default:
 		return fmt.Errorf(`invalid argument: "tunnel-ip-check" must be log, true or false, not %q`, c.TunnelIPCheck)
+	}
+	if c.TunnelIPPrefix4 < 8 || c.TunnelIPPrefix4 > 32 {
+		return errors.New(`invalid argument: "tunnel-ip-prefix4" must be between 8 and 32`)
+	}
+	if c.TunnelIPPrefix6 < 16 || c.TunnelIPPrefix6 > 128 {
+		return errors.New(`invalid argument: "tunnel-ip-prefix6" must be between 16 and 128`)
 	}
 
 	if (c.DashboardUser == "") != (c.DashboardPass == "") {

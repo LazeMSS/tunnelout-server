@@ -21,6 +21,9 @@ type ManagerOptions struct {
 	ListenHost string
 	// IPCheck is applied to tunnel sockets from another address than the one that opened the tunnel.
 	IPCheck IPCheck
+	// IPBits4 and IPBits6 widen the IP check to the /N network around the tunnel's address.
+	IPBits4 int
+	IPBits6 int
 }
 
 // ClientInfo is returned when a new tunnel is created.
@@ -77,6 +80,8 @@ func (m *ClientManager) NewClient(id, authUser, authPass, ipAddr, agentName stri
 		ListenHost:    m.opts.ListenHost,
 		AllowedIP:     allowedIP,
 		IPCheck:       m.opts.IPCheck,
+		AllowedBits4:  m.opts.IPBits4,
+		AllowedBits6:  m.opts.IPBits6,
 		ports:         m.ports,
 		OnOnline: func() {
 			if client != nil {
