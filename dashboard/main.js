@@ -1,1217 +1,868 @@
-/* template design for the dashboard*/
-var templates = {
-    // Main dashboard
-    clients: {
-        title: 'Clients',
-        icon: 'bi bi-people'
-    },
-    os: {
-        title: 'Operating system',
-        icon: 'bi bi-cpu'
-    },
-    enviroment: {
-        title: 'Enviroment',
-        icon: 'bi bi-terminal'
-    },
-    configuration: {
-        title: 'TunnelOut configuration',
-        icon: 'bi bi-sliders'
-    },
-    packinfo: {
-        title: 'Application/Package',
-        icon: 'bi bi-code-square'
-    },
+// tunnelOut dashboard: an overview of the server and its tunnels (admin login) or one tunnel
+// (that tunnel's login). Plain JavaScript without libraries.
+//
+// Everything that comes from the server - tunnel names, request URLs, headers sent by visitors,
+// whois answers - is put on the page as text (textContent, never innerHTML), so it can not
+// inject markup or scripts into the dashboard.
+'use strict';
 
-    // Client details
-    basic: {
-        title: 'Basic',
-        icon: 'bi bi-info-lg'
-    },
-    stats: {
-        title: 'Statistics',
-        icon: 'bi bi-activity'
-    },
-};
+(() => {
+	const REFRESH_MS = 15000;
+	// The server's rule for reserved subdomains.
+	const HOSTNAME_RE = /^(?:[a-z0-9][a-z0-9-]{4,63}[a-z0-9]|[a-z0-9]{4,63})$/;
+	const SVG_NS = 'http://www.w3.org/2000/svg';
 
-/* what fields to we store pr. client - hostname is minimum :) */
-var clientEditSet = {
-    hostname : {
-        type : 'text',
-        name : 'Hostname',
-        required : true
-    }
-}
+	const state = {
+		// The server sets authType=client for a tunnel's own login; the API decides what is allowed.
+		isAdmin: getCookie('authType') !== 'client',
+		siteTitle: document.title.replace(/: dashboard$/, ''),
+		view: '',
+		tunnelId: '',
+		timer: null,
+		refresh: null,
+		busy: 0,
+		clientsEnabled: null, // null: not known yet
+		editFields: { hostname: { type: 'text', name: 'Hostname', required: true } },
+		sort: { key: 'status', dir: 1 },
+		editorData: {},
+		errorFromRefresh: false,
+	};
 
-// Hackish
-var noCpus = 0;
-var headerModal = null;
-var whoismodal = null;
-var confirmModal = null;
-var clientEditor = null;
-var clientTimer = null;
-var adminTimer = null;
-var isAdmin = false;
+	const $ = (sel, root = document) => root.querySelector(sel);
 
-var curRefresh = function(){};
+	/* ---------------------------------------------------------------------------------------- */
+	/* DOM helpers                                                                              */
 
-// Random generator
-const rnd = (() => {
-    const gen = (min, max) => max++ && [...Array(max-min)].map((s, i) => String.fromCharCode(min+i));
+	// el creates an element. props: class, text, on: {event: fn}, data: {...}; booleans set
+	// properties (hidden, required), other values attributes. Children are nodes or text.
+	function el(tag, props, ...children) {
+		const node = document.createElement(tag);
+		for (const [k, v] of Object.entries(props || {})) {
+			if (v === undefined || v === null || v === false) continue;
+			if (k === 'class') node.className = v;
+			else if (k === 'text') node.textContent = v;
+			else if (k === 'on') for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
+			else if (k === 'data') Object.assign(node.dataset, v);
+			else if (typeof v === 'boolean') node[k] = v;
+			else node.setAttribute(k, v);
+		}
+		for (const c of children.flat()) {
+			if (c === null || c === undefined || c === false) continue;
+			node.append(c instanceof Node ? c : String(c));
+		}
+		return node;
+	}
 
-    const sets = {
-        num: gen(48,57),
-        alphaLower: gen(97,122),
-        alphaUpper: gen(65,90),
-        special: [...`~!@#$%^&*()_+-=[]\{}|;:'",./<>?`]
-    };
+	function icon(name) {
+		const svg = document.createElementNS(SVG_NS, 'svg');
+		svg.setAttribute('class', 'icon');
+		svg.setAttribute('aria-hidden', 'true');
+		const use = document.createElementNS(SVG_NS, 'use');
+		use.setAttribute('href', '#i-' + name);
+		svg.append(use);
+		return svg;
+	}
 
-    function* iter(len, set) {
-        if (set.length < 1) set = Object.values(sets).flat();
-        for (let i = 0; i < len; i++) yield set[Math.random() * set.length|0]
-    }
+	function iconButton(name, title, onClick, cls = '') {
+		return el('button', { type: 'button', class: 'icon-btn ' + cls, title, 'aria-label': title, on: { click: onClick } }, icon(name));
+	}
 
-    return Object.assign(((len, ...set) => [...iter(len, set.flat())].join('')), sets);
+	// withMark returns text as nodes with every match of query (lowercase) wrapped in <mark>.
+	function withMark(text, query) {
+		text = String(text ?? '');
+		if (!query) return [text];
+		const out = [];
+		const lower = text.toLowerCase();
+		let from = 0;
+		for (let at = lower.indexOf(query); at !== -1; at = lower.indexOf(query, from)) {
+			out.push(text.slice(from, at), el('mark', { text: text.slice(at, at + query.length) }));
+			from = at + query.length;
+		}
+		out.push(text.slice(from));
+		return out;
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Formatting                                                                               */
+
+	const numberFormat = new Intl.NumberFormat();
+
+	function fmtNum(n) {
+		return typeof n === 'number' ? numberFormat.format(n) : String(n ?? '');
+	}
+
+	function fmtDuration(seconds) {
+		const s = Math.max(0, Math.floor(Number(seconds) || 0));
+		const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+		if (d) return `${d}d ${h}h`;
+		if (h) return `${h}h ${m}m`;
+		if (m) return `${m}m ${s % 60}s`;
+		return `${s}s`;
+	}
+
+	function fmtAgo(ms) {
+		if (!ms) return '—';
+		const seconds = (Date.now() - ms) / 1000;
+		return seconds < 5 ? 'just now' : fmtDuration(seconds) + ' ago';
+	}
+
+	function fmtDate(ms) {
+		return ms ? new Date(ms).toLocaleString() : '—';
+	}
+
+	function fmtBytes(bytes) {
+		const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+		let v = Number(bytes) || 0, i = 0;
+		while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+		return (i ? v.toFixed(1) : v) + ' ' + units[i];
+	}
+
+	// humanize turns api keys (snake_case, camelCase) into labels.
+	const LABELS = {
+		ip_adr: 'IP address', ip: 'IP', url: 'URL', pid: 'PID', cpus: 'CPUs', os: 'OS',
+		keep_alive: 'Keep-alive', keep_alive_ms: 'Keep-alive (ms)', go_version: 'Go version',
+		numGC: 'GC runs', cpu_usage: 'CPU usage', load_avg: 'Load average', ipaddress: 'IP address',
+		clientvalid: 'Client valid', kicksameip: 'Kick same IP', nohttpredir: 'No HTTP redirect',
+		free_mem: 'Free memory', total_mem: 'Total memory', mem: 'Memory', exec: 'Executable', self: 'Command line',
+	};
+
+	function humanize(key) {
+		if (Object.hasOwn(LABELS, key)) return LABELS[key];
+		const s = String(key).replace(/_/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
+		return s.charAt(0).toUpperCase() + s.slice(1);
+	}
+
+	// fmtValue formats one api value for a key/value list; path is the parent object's key.
+	function fmtValue(key, v, path) {
+		if (v === null || v === undefined || v === '') return '—';
+		if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+		if (Array.isArray(v)) return v.length ? v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ') : '—';
+		if (/uptime$/i.test(key)) return fmtDuration(v);
+		if (/^(lastActivity|connected_at|reqTime)$/.test(key)) return fmtDate(v);
+		if (path === 'mem' && typeof v === 'number' && key !== 'numGC') return fmtBytes(v);
+		// ids and ports read wrong with thousands separators
+		if (typeof v === 'number') return /port|pid/i.test(key) ? String(v) : fmtNum(v);
+		return String(v);
+	}
+
+	function parseMB(s) {
+		return Number(String(s ?? '').replace(/\s*MB$/i, '')) || 0;
+	}
+
+	function level(pct) {
+		return pct >= 90 ? 'bad' : pct >= 75 ? 'warn' : '';
+	}
+
+	function meter(pct, cls) {
+		if (cls === undefined) cls = level(pct);
+		const bar = el('span');
+		bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+		return el('div', { class: 'meter ' + cls, role: 'meter', 'aria-valuenow': Math.round(pct), 'aria-valuemin': 0, 'aria-valuemax': 100 }, bar);
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Server access                                                                            */
+
+	// api fetches JSON (or text). It returns null on failure and shows the error in the banner
+	// unless quiet is set; api.status holds the last HTTP status.
+	async function api(url, opts = {}, quiet = false) {
+		setBusy(1);
+		try {
+			const res = await fetch(url, { credentials: 'same-origin', ...opts });
+			api.status = res.status;
+			const isJson = (res.headers.get('content-type') || '').includes('application/json');
+			const data = isJson ? await res.json() : await res.text();
+			if (!res.ok) {
+				const msg = (data && (data.errorMsg || data.message)) || '';
+				throw new Error(`${res.status} ${res.statusText}${msg ? ': ' + msg : ''}`);
+			}
+			return data;
+		} catch (err) {
+			if (!quiet) showError(`${opts.method || 'GET'} ${url} failed`, err.message);
+			return null;
+		} finally {
+			setBusy(-1);
+		}
+	}
+
+	function sendJSON(url, method, payload) {
+		return api(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+	}
+
+	function setBusy(delta) {
+		state.busy += delta;
+		$('#updated').classList.toggle('busy', state.busy > 0);
+	}
+
+	function markUpdated() {
+		$('#updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+		if (state.errorFromRefresh) {
+			$('#banner').hidden = true;
+			state.errorFromRefresh = false;
+		}
+	}
+
+	function showError(message, tech, fromRefresh = false) {
+		$('#bannerMsg').textContent = message;
+		$('#bannerTech').textContent = tech || '';
+		$('#bannerTime').textContent = new Date().toLocaleTimeString();
+		$('#banner').hidden = false;
+		state.errorFromRefresh = fromRefresh;
+	}
+
+	// schedule runs fn now and then every REFRESH_MS while the page is visible.
+	async function schedule(fn) {
+		clearInterval(state.timer);
+		state.refresh = fn;
+		state.timer = setInterval(() => { if (!document.hidden) fn(); }, REFRESH_MS);
+		await fn();
+	}
+
+	async function loadUserFields() {
+		if (!state.isAdmin) return;
+		// Optional extra client fields, as in the node server: dashboard/userfields.json.
+		const extra = await api('userfields.json', {}, true);
+		if (extra && typeof extra === 'object') Object.assign(state.editFields, extra);
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Navigation                                                                               */
+
+	function route() {
+		const m = location.pathname.match(/\/dashboard\/c\/([^/]+)/);
+		if (m) showTunnel(decodeURIComponent(m[1]));
+		else if (state.isAdmin) showAdmin();
+	}
+
+	function navigate(path) {
+		if (location.pathname !== path) history.pushState(null, '', path);
+		route();
+	}
+
+	function tunnelPath(id) {
+		return '/dashboard/c/' + encodeURIComponent(id) + '/';
+	}
+
+	function setCrumbs(items) {
+		const nav = $('#crumbs');
+		nav.replaceChildren();
+		items.forEach((item, i) => {
+			nav.append(icon('chevron'));
+			if (item.path && i < items.length - 1) {
+				nav.append(el('a', { href: item.path, text: item.text, on: { click: (e) => { e.preventDefault(); navigate(item.path); } } }));
+			} else {
+				nav.append(el('span', { class: 'current', text: item.text }));
+			}
+		});
+	}
+
+	function siteURL(id) {
+		return '//' + id + '.' + location.host;
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Shared pieces                                                                            */
+
+	// kpi is one key figure. pct adds a meter; meterCls overrides its colour (default: by level).
+	function kpi(label, value, sub, pct, meterCls) {
+		return el('div', { class: 'kpi' },
+			el('div', { class: 'kpi-label', text: label }),
+			el('div', { class: 'kpi-value' }, value),
+			sub ? el('div', { class: 'kpi-sub', text: sub, title: sub }) : null,
+			pct === undefined ? null : meter(pct, meterCls));
+	}
+
+	// ipCell shows an address; the admin can look it up in the server's whois.
+	function ipNode(ip, query = '') {
+		if (!ip) return '—';
+		const external = el('a', { href: 'https://www.whois.com/whois/' + encodeURIComponent(ip), target: '_blank', rel: 'noopener noreferrer', title: 'Whois on whois.com' }, icon('external'));
+		if (!state.isAdmin) return el('span', null, withMark(ip, query), ' ', external);
+		return el('span', null,
+			el('button', { type: 'button', class: 'link-btn mono', title: 'Whois lookup', on: { click: () => whois(ip) } }, withMark(ip, query)),
+			' ', external);
+	}
+
+	// kvList renders an object as a key/value list; nested objects become groups. With rawKeys
+	// the keys are shown as they are (header names) instead of as labels.
+	function kvList(obj, path = '', special = {}, rawKeys = false) {
+		const dl = el('dl', { class: 'kv' });
+		const add = (o, p) => {
+			for (const [key, value] of Object.entries(o || {})) {
+				if (value && typeof value === 'object' && !Array.isArray(value)) {
+					dl.append(el('dt', { class: 'group', text: humanize(key) }));
+					add(value, key);
+					continue;
+				}
+				const custom = special[key] ? special[key](value, o) : undefined;
+				dl.append(el('dt', { text: rawKeys ? key : humanize(key) }), el('dd', null, custom === undefined ? fmtValue(key, value, p) : custom));
+			}
+		};
+		add(obj, path);
+		return dl;
+	}
+
+	function detailsPanel(id, title, hint, body, open = false) {
+		let d = document.getElementById(id);
+		if (!d) {
+			d = el('details', { class: 'panel details', id, open },
+				el('summary', null, icon('chevron'), el('span', { text: title }), el('span', { class: 'hint' })),
+				el('div', { class: 'details-body' }));
+		}
+		$('.hint', d).textContent = hint || '';
+		$('.details-body', d).replaceChildren(body);
+		return d;
+	}
+
+	function confirmBox(title, body, yesText = 'Yes') {
+		const d = $('#confirmDialog');
+		$('.dialog-title', d).textContent = title;
+		$('.dialog-body', d).textContent = body;
+		$('#confirmYes', d).textContent = yesText;
+		d.returnValue = '';
+		return new Promise((resolve) => {
+			d.addEventListener('close', () => resolve(d.returnValue === 'yes'), { once: true });
+			d.showModal();
+		});
+	}
+
+	function infoBox(title, content) {
+		const d = $('#infoDialog');
+		$('.dialog-title', d).textContent = title;
+		$('.dialog-scroll', d).replaceChildren(content);
+		if (!d.open) d.showModal();
+	}
+
+	async function whois(ip) {
+		const data = await api('/api/whoisip/' + encodeURIComponent(ip));
+		if (!data) return;
+		infoBox('Whois ' + ip, el('pre', { text: String(data.result ?? 'No answer').trim() }));
+	}
+
+	async function disconnect(id) {
+		const ok = await confirmBox('Disconnect ' + id + '?', 'The tunnel is closed now. The client normally reconnects by itself within a few seconds.', 'Disconnect');
+		if (!ok) return;
+		if (await api('/api/tunnels/' + encodeURIComponent(id), { method: 'DELETE' }) !== null) {
+			if (state.view === 'tunnel') navigate('/dashboard/');
+			else state.refresh && state.refresh();
+		}
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Overview (admin)                                                                         */
+
+	const tunnelColumns = [
+		{ key: 'status', label: '', value: (r) => (r.online ? 0 : 1) },
+		{ key: 'name', label: 'Tunnel', value: (r) => r.name },
+		{ key: 'ip', label: 'IP address', value: (r) => r.ip },
+		{ key: 'agent', label: 'Client', value: (r) => r.agent, cls: 'hide-sm' },
+		{ key: 'sockets', label: 'Sockets', value: (r) => r.sockets, num: true },
+		{ key: 'requests', label: 'Requests', value: (r) => r.requests, num: true, cls: 'hide-sm' },
+		{ key: 'uptime', label: 'Uptime', value: (r) => r.uptime, num: true },
+		{ key: 'last', label: 'Last activity', value: (r) => r.last, num: true },
+	];
+
+	function showAdmin() {
+		state.view = 'admin';
+		state.tunnelId = '';
+		document.title = state.siteTitle + ': dashboard';
+		setCrumbs([{ text: 'Overview', path: '/dashboard/' }]);
+
+		const filter = el('input', { type: 'search', id: 'tunnelFilter', placeholder: 'Search tunnels', autocomplete: 'off',
+			on: { input: () => state.lastStatus && renderTunnels() } });
+		const manage = el('button', { type: 'button', class: 'btn', id: 'manageBtn', hidden: true, on: { click: () => openEditor() } },
+			icon('users'), 'Manage clients');
+		$('#view').replaceChildren(
+			el('section', { class: 'kpis', id: 'kpis', 'aria-label': 'Key figures' }),
+			el('section', { class: 'panel' },
+				el('div', { class: 'panel-head' },
+					el('h2', null, 'Tunnels ', el('span', { class: 'count', id: 'tunnelCount' })),
+					el('div', { class: 'toolbar' }, el('label', { class: 'search' }, icon('search'), filter), manage)),
+				el('div', { class: 'table-wrap' }, el('table', { class: 'table', id: 'tunnelTable' }, el('thead'), el('tbody')))),
+			el('div', { id: 'details' }));
+		schedule(refreshAdmin);
+	}
+
+	async function refreshAdmin() {
+		const status = await api('/api/status', {}, true);
+		if (state.view !== 'admin') return;
+		if (!status) {
+			showError('Could not load the server status', `${api.status || ''} - retrying every ${REFRESH_MS / 1000} seconds`, true);
+			return;
+		}
+		state.lastStatus = status;
+		state.clientsEnabled = !!(status.configuration && status.configuration.arguments && status.configuration.arguments.clientsFile);
+		state.reserved = state.clientsEnabled ? await api('/api/clients/', {}, true) : null;
+		if (state.view !== 'admin') return;
+		$('#manageBtn').hidden = !state.clientsEnabled;
+		renderKpis(status);
+		renderTunnels();
+		renderDetails(status);
+		markUpdated();
+	}
+
+	function renderKpis(s) {
+		const tunnels = Object.values(s.clients || {});
+		const online = tunnels.length;
+		const sum = (k) => tunnels.reduce((n, t) => n + (Number(t[k]) || 0), 0);
+		const args = (s.configuration && s.configuration.arguments) || {};
+		const os = s.os || {}, env = s.enviroment || {};
+		const items = [];
+
+		if (state.clientsEnabled && s.totalClients) {
+			items.push(kpi('Tunnels online', [fmtNum(online), el('small', { text: ' / ' + fmtNum(s.totalClients) })], 'of the clients in the clients file', online / s.totalClients * 100, ''));
+		} else {
+			items.push(kpi('Tunnels online', fmtNum(online), args.publicServer ? 'public server' : 'connected'));
+		}
+		items.push(kpi('Sockets', fmtNum(sum('sockets')), `up to ${fmtNum(args.maxSockets || 0)} per tunnel`));
+		items.push(kpi('Requests', fmtNum(sum('requests')), 'since the open tunnels connected'));
+		items.push(kpi('Server uptime', fmtDuration(env.uptime), s.packinfo && s.packinfo.version ? 'version ' + s.packinfo.version : ''));
+
+		const total = parseMB(os.total_mem), free = parseMB(os.free_mem);
+		if (total > 0) {
+			const pct = (total - free) / total * 100;
+			items.push(kpi('Memory', Math.round(pct) + '%', `${fmtNum(total - free)} of ${fmtNum(total)} MB used`, pct));
+		} else if (env.mem) {
+			items.push(kpi('Server memory', fmtBytes(env.mem.sys), 'taken by the server process'));
+		}
+
+		if (Array.isArray(os.load_avg) && os.load_avg.length && os.cpus) {
+			const load = Number(os.load_avg[0]) || 0;
+			items.push(kpi('Load', String(os.load_avg[0]), `${os.cpus} CPUs · 5m ${os.load_avg[1] ?? '-'} · 15m ${os.load_avg[2] ?? '-'}`, load / os.cpus * 100));
+		} else if (os.cpus) {
+			items.push(kpi('CPUs', fmtNum(os.cpus), os.platform || ''));
+		}
+		$('#kpis').replaceChildren(...items);
+	}
+
+	// tunnelRows merges the open tunnels with the reserved clients that are not connected.
+	function tunnelRows() {
+		const s = state.lastStatus;
+		const rows = Object.entries(s.clients || {}).map(([name, t]) => ({
+			name, online: true, ip: t.ip_adr, agent: t.agent || '', sockets: t.sockets ?? null,
+			requests: t.requests ?? null, uptime: t.uptime, last: t.lastActivity,
+		}));
+		const reserved = state.reserved;
+		if (reserved && !Array.isArray(reserved) && typeof reserved === 'object') {
+			const seen = new Set(rows.map((r) => r.name));
+			for (const entry of Object.values(reserved)) {
+				const name = entry && entry.hostname;
+				if (name && !seen.has(name)) {
+					rows.push({ name, online: false, ip: '', agent: '', sockets: null, requests: null, uptime: null, last: null });
+					seen.add(name);
+				}
+			}
+		}
+		return rows;
+	}
+
+	function sortRows(rows, columns) {
+		const col = columns.find((c) => c.key === state.sort.key) || columns[0];
+		const dir = state.sort.dir;
+		return rows.sort((a, b) => {
+			const va = col.value(a), vb = col.value(b);
+			// empty values last, whatever the direction
+			if (va === null || va === undefined || va === '') return (vb === null || vb === undefined || vb === '') ? a.name.localeCompare(b.name) : 1;
+			if (vb === null || vb === undefined || vb === '') return -1;
+			const cmp = typeof va === 'number' && typeof vb === 'number' ? va - vb : String(va).localeCompare(String(vb), undefined, { numeric: true });
+			return cmp * dir || a.name.localeCompare(b.name);
+		});
+	}
+
+	function sortHeader(columns, rerender) {
+		return el('tr', null, columns.map((c) => {
+			const sorted = state.sort.key === c.key;
+			const th = el('th', {
+				class: ['sortable', c.num ? 'num' : '', c.cls || ''].join(' ').trim(), scope: 'col', title: c.label ? 'Sort by ' + c.label.toLowerCase() : 'Sort by status',
+				'aria-sort': sorted ? (state.sort.dir > 0 ? 'ascending' : 'descending') : null,
+				on: { click: () => {
+					state.sort = { key: c.key, dir: sorted ? -state.sort.dir : (c.num ? -1 : 1) };
+					rerender();
+				} },
+			}, c.label);
+			return th;
+		}), el('th', null, el('span', { class: 'sr-only', text: 'Actions' })));
+	}
+
+	function renderTunnels() {
+		const query = ($('#tunnelFilter').value || '').trim().toLowerCase();
+		let rows = tunnelRows();
+		const online = rows.filter((r) => r.online).length;
+		const offline = rows.length - online;
+		$('#tunnelCount').textContent = offline ? `${online} online · ${offline} offline` : `${online} online`;
+
+		if (query) rows = rows.filter((r) => [r.name, r.ip, r.agent].some((v) => String(v || '').toLowerCase().includes(query)));
+		sortRows(rows, tunnelColumns);
+
+		const table = $('#tunnelTable');
+		$('thead', table).replaceChildren(sortHeader(tunnelColumns, renderTunnels));
+		const tbody = $('tbody', table);
+		if (!rows.length) {
+			const msg = query ? `No tunnels match “${query}”.` : 'No tunnels are connected.';
+			tbody.replaceChildren(el('tr', null, el('td', { colspan: tunnelColumns.length + 1, class: 'empty', text: msg })));
+			return;
+		}
+		tbody.replaceChildren(...rows.map((r) => tunnelRow(r, query)));
+	}
+
+	function tunnelRow(r, query) {
+		const name = r.online
+			? el('a', { class: 'name', href: tunnelPath(r.name), title: 'Show this tunnel', on: { click: (e) => { e.preventDefault(); navigate(tunnelPath(r.name)); } } }, withMark(r.name, query))
+			: el('span', { class: 'name' }, withMark(r.name, query));
+		const actions = el('td', { class: 'actions' });
+		if (r.online) actions.append(el('a', { class: 'icon-btn', href: siteURL(r.name), target: '_blank', rel: 'noopener', title: 'Open the site', 'aria-label': 'Open the site' }, icon('external')));
+		if (state.clientsEnabled) actions.append(iconButton('edit', 'Edit client', () => openEditor(r.name)));
+		if (r.online) actions.append(iconButton('power', 'Disconnect', () => disconnect(r.name), 'danger'));
+
+		return el('tr', { class: r.online ? '' : 'offline' },
+			el('td', null, el('span', { class: 'dot' + (r.online ? ' on' : ''), title: r.online ? 'Online' : 'Offline (reserved, not connected)' })),
+			el('td', null, name),
+			el('td', null, r.online ? ipNode(r.ip, query) : '—'),
+			el('td', { class: 'hide-sm dim', title: r.agent }, r.agent ? withMark(r.agent, query) : '—'),
+			el('td', { class: 'num' }, r.sockets === null ? '—' : fmtNum(r.sockets)),
+			el('td', { class: 'num hide-sm' }, r.requests === null ? '—' : fmtNum(r.requests)),
+			el('td', { class: 'num' }, r.uptime === null ? '—' : fmtDuration(r.uptime)),
+			el('td', { class: 'num', title: r.last ? fmtDate(r.last) : '' }, r.last ? fmtAgo(r.last) : '—'),
+			actions);
+	}
+
+	function renderDetails(s) {
+		const os = s.os || {};
+		const total = parseMB(os.total_mem), free = parseMB(os.free_mem);
+		const special = {
+			total_mem: (v) => (total > 0 ? el('div', null, v, meter((total - free) / total * 100)) : undefined),
+			load_avg: (v) => (Array.isArray(v) && v.length ? `${v[0]} (1 min) · ${v[1] ?? '-'} (5 min) · ${v[2] ?? '-'} (15 min)` : undefined),
+			self: (v) => el('code', { text: v }),
+			exec: (v) => el('code', { text: v }),
+		};
+		const system = { operating_system: s.os, server_process: s.enviroment };
+		const config = Object.assign({}, s.configuration);
+		const args = config.arguments;
+		delete config.arguments;
+
+		const details = $('#details');
+		const panels = [
+			detailsPanel('d-system', 'System', [os.hostname, os.platform].filter(Boolean).join(' · '), kvList(system, '', special)),
+			detailsPanel('d-config', 'Configuration', args && args.domain ? args.domain : '', kvList(Object.assign(config, args))),
+			detailsPanel('d-package', 'Package', s.packinfo ? `${s.packinfo.name || ''} ${s.packinfo.version || ''}` : '', kvList(s.packinfo)),
+		];
+		if (!details.childElementCount) details.append(...panels);
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* One tunnel                                                                               */
+
+	function showTunnel(id) {
+		state.view = 'tunnel';
+		state.tunnelId = id;
+		document.title = state.siteTitle + ': ' + id;
+		setCrumbs(state.isAdmin ? [{ text: 'Overview', path: '/dashboard/' }, { text: id }] : [{ text: id }]);
+
+		const actions = el('div', { class: 'actions' },
+			el('a', { class: 'btn', href: siteURL(id), target: '_blank', rel: 'noopener' }, icon('external'), 'Open site'));
+		if (state.isAdmin) {
+			actions.append(
+				el('button', { type: 'button', class: 'btn', id: 'editTunnelBtn', hidden: true, on: { click: () => openEditor(id) } }, icon('edit'), 'Edit client'),
+				el('button', { type: 'button', class: 'btn', on: { click: () => disconnect(id) } }, icon('power'), 'Disconnect'));
+		}
+		$('#view').replaceChildren(
+			el('div', { class: 'page-head' },
+				el('h1', { text: id + '.' + location.hostname }),
+				el('span', { class: 'badge', id: 'tunnelState' }),
+				actions),
+			el('section', { class: 'kpis', id: 'kpis', 'aria-label': 'Key figures' }),
+			el('div', { class: 'cols' },
+				el('section', { class: 'panel' },
+					el('div', { class: 'panel-head' }, el('h2', { text: 'Connection' })),
+					el('div', { id: 'tunnelInfo' })),
+				el('section', { class: 'panel' },
+					el('div', { class: 'panel-head' }, el('h2', null, 'Last requests ', el('span', { class: 'count', id: 'requestCount' }))),
+					el('div', { class: 'table-wrap' }, el('table', { class: 'table', id: 'requestTable' }, el('thead'), el('tbody'))))));
+		schedule(refreshTunnel);
+	}
+
+	async function refreshTunnel() {
+		const id = state.tunnelId;
+		const data = await api('/api/tunnels/' + encodeURIComponent(id), {}, true);
+		if (state.view !== 'tunnel' || state.tunnelId !== id) return;
+		if (!data) {
+			if (api.status === 404) {
+				$('#tunnelState').className = 'badge';
+				$('#tunnelState').textContent = 'Not connected';
+				$('#kpis').replaceChildren(el('div', { class: 'kpi' }, el('div', { class: 'kpi-label', text: 'Status' }),
+					el('div', { class: 'kpi-sub', text: 'The tunnel is not connected right now. This page updates when it is back.' })));
+				markUpdated();
+			} else {
+				showError('Could not load the tunnel', `${api.status || ''} - retrying every ${REFRESH_MS / 1000} seconds`, true);
+			}
+			return;
+		}
+		if (state.isAdmin && state.clientsEnabled === null) {
+			const s = await api('/api/status', {}, true);
+			state.clientsEnabled = !!(s && s.configuration && s.configuration.arguments && s.configuration.arguments.clientsFile);
+		}
+		const btn = $('#editTunnelBtn');
+		if (btn) btn.hidden = !state.clientsEnabled;
+		renderTunnel(data);
+		markUpdated();
+	}
+
+	function renderTunnel(data) {
+		const b = data.basic || {}, st = data.stats || {};
+		const badge = $('#tunnelState');
+		badge.className = 'badge ' + (b.closed ? 'bad' : 'ok');
+		badge.textContent = b.closed ? 'Closing' : 'Online';
+
+		const items = [
+			kpi('Sockets', fmtNum(st.connectedSockets ?? 0), `${fmtNum(st.idleSockets ?? 0)} idle, ready for requests`),
+		];
+		if (st.requests !== undefined) items.push(kpi('Requests', fmtNum(st.requests), 'since the tunnel connected'));
+		items.push(
+			kpi('Uptime', fmtDuration(b.uptime), 'since ' + fmtDate(b.connected_at)),
+			kpi('Last activity', fmtAgo(b.lastActivity || st.lastActivity), fmtDate(b.lastActivity || st.lastActivity)));
+		if (st.rejectedSockets) items.push(kpi('Rejected sockets', fmtNum(st.rejectedSockets), 'over the limit or from another network'));
+		$('#kpis').replaceChildren(...items);
+
+		const info = Object.assign({}, b);
+		delete info.id;
+		$('#tunnelInfo').replaceChildren(kvList(info, '', { ip_adr: (v) => ipNode(v), agent: (v) => el('code', { text: v || '—' }) }));
+		renderRequests(Array.isArray(st.last10request) ? st.last10request : []);
+	}
+
+	function statusBadge(code) {
+		const cls = code >= 500 ? 'bad' : code >= 400 ? 'warn' : code >= 200 && code < 300 ? 'ok' : '';
+		return el('span', { class: 'badge ' + cls, text: code ? String(code) : '—' });
+	}
+
+	function renderRequests(list) {
+		const table = $('#requestTable');
+		$('#requestCount').textContent = list.length ? `(${list.length})` : '';
+		$('thead', table).replaceChildren(el('tr', null,
+			el('th', { text: 'Time' }), el('th', { text: 'Request' }), el('th', { text: 'Status' }),
+			el('th', { class: 'hide-sm', text: 'From' }), el('th')));
+		const tbody = $('tbody', table);
+		if (!list.length) {
+			tbody.replaceChildren(el('tr', null, el('td', { colspan: 5, class: 'empty', text: 'No requests yet.' })));
+			return;
+		}
+		tbody.replaceChildren(...list.slice().reverse().map((r) => el('tr', null,
+			el('td', { class: 'dim', title: fmtDate(r.reqTime) }, r.reqTime ? new Date(r.reqTime).toLocaleTimeString() : '—'),
+			el('td', { class: 'wrap' }, el('strong', { text: (r.method || '') + ' ' }), el('code', { text: r.url || '' })),
+			el('td', null, statusBadge(r.statusCode)),
+			el('td', { class: 'hide-sm' }, ipNode(r.ip)),
+			el('td', { class: 'actions' }, iconButton('list', 'Show headers', () => showRequest(r))))));
+	}
+
+	function showRequest(r) {
+		const main = Object.assign({}, r);
+		const headers = main.headers || {};
+		delete main.headers;
+		const asCode = Object.fromEntries(Object.keys(headers).map((k) => [k, (v) => el('code', { text: String(v) })]));
+		const body = el('div', null, kvList(main, '', { ip: (v) => ipNode(v), url: (v) => el('code', { text: v }) }),
+			el('h3', { class: 'kv-title', text: 'Headers' }), kvList(headers, 'headers', asCode, true));
+		infoBox(`${r.method || ''} ${r.url || ''}`, body);
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Client editor (clients file)                                                             */
+
+	async function openEditor(editHostname) {
+		const d = $('#clientEditor');
+		if (!d.open) d.showModal();
+		await loadEditorList(editHostname);
+	}
+
+	function showEditorList() {
+		$('#editorForm').hidden = true;
+		$('#editorList').hidden = false;
+		$('#clientEditor .dialog-title').textContent = 'Clients';
+	}
+
+	async function loadEditorList(editHostname) {
+		showEditorList();
+		const table = $('#editorTable');
+		const fields = Object.entries(state.editFields);
+		$('tbody', table).replaceChildren(el('tr', null, el('td', { class: 'empty', text: 'Loading…' })));
+		const data = await api('/api/clients/');
+		if (!data) return;
+
+		if (Array.isArray(data)) {
+			// A plain list of client keys: there are no fields to edit.
+			$('thead', table).replaceChildren();
+			$('tbody', table).replaceChildren(el('tr', null, el('td', { class: 'empty wrap',
+				text: 'The clients file is a plain list of client keys, which has nothing to edit here. Change it on the server, or use the {"key": {"hostname": ...}} form to reserve names.' })));
+			$('#newClientBtn').hidden = true;
+			return;
+		}
+		$('#newClientBtn').hidden = false;
+		state.editorData = data;
+
+		$('thead', table).replaceChildren(el('tr', null,
+			el('th', { title: 'Online' }), fields.map(([, f]) => el('th', { text: f.name || '' })), el('th')));
+		const rows = Object.entries(data).map(([key, entry]) => {
+			const tr = el('tr', { class: 'clickable', title: 'Edit client', on: { click: () => showEditorForm(entry, key) } },
+				el('td', null, el('span', { class: 'dot' + (entry.online ? ' on' : ''), title: entry.online ? 'Online' : 'Offline' })),
+				fields.map(([k]) => el('td', { class: k === 'hostname' ? 'name' : '', text: entry[k] === undefined ? '—' : String(entry[k]) })),
+				el('td', { class: 'actions' }, iconButton('trash', 'Delete client', (e) => { e.stopPropagation(); deleteClient(entry.hostname); }, 'danger')));
+			tr.dataset.search = Object.values(entry).join(' ').toLowerCase();
+			return tr;
+		});
+		$('tbody', table).replaceChildren(...rows);
+		if (!rows.length) $('tbody', table).replaceChildren(el('tr', null, el('td', { colspan: fields.length + 2, class: 'empty', text: 'No clients yet.' })));
+		filterEditor();
+
+		if (editHostname) {
+			const hit = Object.entries(data).find(([, entry]) => entry.hostname === editHostname);
+			if (hit) showEditorForm(hit[1], hit[0]);
+		}
+	}
+
+	function filterEditor() {
+		const q = $('#editorFilter').value.trim().toLowerCase();
+		$('#editorTable tbody').querySelectorAll('tr[data-search]').forEach((tr) => { tr.hidden = !!q && !tr.dataset.search.includes(q); });
+	}
+
+	async function deleteClient(hostname) {
+		if (!await confirmBox('Delete client ' + hostname + '?', 'Its key stops working and the name is no longer reserved. An open tunnel stays open until it disconnects.', 'Delete')) return;
+		if (await api('/api/clients/' + encodeURIComponent(hostname), { method: 'DELETE' }) !== null) {
+			await loadEditorList();
+			state.refresh && state.refresh();
+		}
+	}
+
+	function randomSecret(len = 24) {
+		const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+		const bytes = crypto.getRandomValues(new Uint32Array(len));
+		return Array.from(bytes, (b) => chars[b % chars.length]).join('');
+	}
+
+	function field(name, label, value, opts = {}) {
+		const input = el('input', { id: 'f_' + name, name, type: opts.type || 'text', value: value ?? '', placeholder: opts.placeholder,
+			required: !!opts.required, autocomplete: opts.autocomplete || 'off', class: opts.mono ? 'mono' : null, spellcheck: 'false' });
+		const row = el('div', { class: 'row' }, input, opts.extra || null);
+		return { input, node: el('div', { class: 'field' }, el('label', { for: input.id, text: label }), row,
+			opts.help ? el('div', { class: 'help', text: opts.help }) : null, el('div', { class: 'error' })) };
+	}
+
+	// showEditorForm edits entry (key = its client key) or, with key null, creates a client.
+	function showEditorForm(entry, key) {
+		const isNew = key === null || key === undefined;
+		entry = entry || {};
+		$('#editorList').hidden = true;
+		const form = $('#editorForm');
+		form.hidden = false;
+		form.classList.remove('validated');
+		$('#clientEditor .dialog-title').textContent = isNew ? 'New client' : 'Client ' + (entry.hostname || '');
+
+		const nodes = [];
+		const inputs = {};
+		for (const [k, f] of Object.entries(state.editFields)) {
+			const fl = field(k, f.name || humanize(k), entry[k], { type: f.type, required: !!f.required,
+				help: k === 'hostname' ? '4-63 lowercase letters, digits and dashes: the tunnel’s subdomain' : null });
+			inputs[k] = fl.input;
+			nodes.push(fl.node);
+		}
+		for (const [k, v] of Object.entries(entry)) {
+			if (k === 'online' || k in state.editFields) continue;
+			const fl = field(k, humanize(k), typeof v === 'object' ? JSON.stringify(v) : v);
+			inputs[k] = fl.input;
+			nodes.push(fl.node);
+		}
+		const gen = el('button', { type: 'button', class: 'btn', title: 'Generate a random secret', on: { click: () => { secret.input.value = randomSecret(); secret.input.dispatchEvent(new Event('input')); } } }, icon('shuffle'), 'Generate');
+		const secret = field('newsecret', isNew ? 'Client key' : 'New client key', '', {
+			required: isNew, mono: true, extra: gen, autocomplete: 'one-time-code',
+			placeholder: isNew ? 'The key the client sends (TO_CLIENTKEY)' : 'Leave empty to keep the current key',
+		});
+		inputs.newsecret = secret.input;
+		nodes.push(secret.node);
+		$('.fields', form).replaceChildren(...nodes);
+
+		const host = inputs.hostname;
+		if (host) host.addEventListener('input', () => { host.value = host.value.toLowerCase(); });
+		// after a failed save, a field's message clears as soon as it is edited
+		for (const input of Object.values(inputs)) {
+			input.addEventListener('input', () => {
+				input.setCustomValidity('');
+				const err = input.closest('.field').querySelector('.error');
+				if (form.classList.contains('validated')) err.textContent = input.validity.valid ? '' : input.validationMessage;
+			});
+		}
+
+		form.onsubmit = async (e) => {
+			e.preventDefault();
+			if (host) {
+				const v = host.value.trim();
+				const taken = Object.entries(state.editorData).some(([k2, en]) => k2 !== key && en.hostname === v);
+				host.setCustomValidity(!HOSTNAME_RE.test(v) ? 'Use 4-63 lowercase letters, digits and dashes.' : taken ? 'Another client already has this name.' : '');
+			}
+			form.classList.add('validated');
+			let ok = true;
+			for (const input of Object.values(inputs)) {
+				const err = input.closest('.field').querySelector('.error');
+				err.textContent = input.validity.valid ? '' : input.validationMessage;
+				ok = ok && input.validity.valid;
+			}
+			if (!ok) return;
+
+			const payload = {};
+			for (const [k, input] of Object.entries(inputs)) {
+				if (input.value.trim() !== '') payload[k] = input.value.trim();
+			}
+			if (isNew) {
+				payload.secret = payload.newsecret;
+				delete payload.newsecret;
+			} else {
+				payload.secret = key;
+			}
+			const buttons = form.querySelectorAll('button');
+			buttons.forEach((b) => { b.disabled = true; });
+			const res = await sendJSON('/api/clients/' + encodeURIComponent(payload.hostname || entry.hostname || ''), 'POST', payload);
+			buttons.forEach((b) => { b.disabled = false; });
+			if (res !== null) {
+				await loadEditorList();
+				state.refresh && state.refresh();
+			}
+		};
+		(inputs.hostname || secret.input).focus();
+	}
+
+	/* ---------------------------------------------------------------------------------------- */
+	/* Start                                                                                    */
+
+	function getCookie(name) {
+		for (const part of document.cookie.split(';')) {
+			const [k, ...v] = part.trim().split('=');
+			if (k === name) return decodeURIComponent(v.join('='));
+		}
+		return '';
+	}
+
+	function setTheme(dark) {
+		document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+		try { localStorage.setItem('tunnelout-theme', dark ? 'dark' : 'light'); } catch (e) { /* storage blocked */ }
+		$('#themeBtn use').setAttribute('href', dark ? '#i-sun' : '#i-moon');
+	}
+
+	function start() {
+		$('#themeBtn use').setAttribute('href', document.documentElement.dataset.theme === 'dark' ? '#i-sun' : '#i-moon');
+		$('#themeBtn').addEventListener('click', () => setTheme(document.documentElement.dataset.theme !== 'dark'));
+		$('#refreshBtn').addEventListener('click', () => state.refresh && state.refresh());
+		$('#bannerClose').addEventListener('click', () => { $('#banner').hidden = true; });
+		$('#brand').addEventListener('click', (e) => {
+			e.preventDefault();
+			navigate(state.isAdmin ? '/dashboard/' : tunnelPath(state.tunnelId || location.pathname.split('/')[3] || ''));
+		});
+		$('#editorFilter').addEventListener('input', filterEditor);
+		$('#newClientBtn').addEventListener('click', () => showEditorForm(null, null));
+		$('#editorBack').addEventListener('click', () => showEditorList());
+		$('#clientEditor').addEventListener('close', () => { $('#editorFilter').value = ''; });
+		// a click on the backdrop closes a dialog
+		document.querySelectorAll('dialog').forEach((d) => d.addEventListener('click', (e) => { if (e.target === d) d.close(); }));
+		document.addEventListener('visibilitychange', () => { if (!document.hidden && state.refresh) state.refresh(); });
+		window.addEventListener('popstate', route);
+
+		loadUserFields();
+		route();
+	}
+
+	start();
 })();
-
-// Main load
-$(function () {
-    if (window.matchMedia('(prefers-color-scheme: dark)').matches){
-        if (getCookie("darkmode") != '0'){
-            toogleDarkMode();
-        }
-    }else{
-        if (getCookie("darkmode") == '1'){
-            toogleDarkMode();
-        }
-    }
-
-    window.addEventListener('popstate', function (e) {
-        if (e.state == null || e.state == '/dashboard/') {
-            loadAdmin(false);
-            return;
-        }
-        // What type of request
-        var cleanUrl = e.state.replace(/\/$/, '');
-        var lastPath = cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1);
-        loadClient(lastPath, false);
-    });
-
-    // What type of request
-    var cleanUrl = window.location.pathname.replace(/\/$/, '');
-    var lastPath = cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1);
-    var cookie = getCookie('authType');
-
-    // Create modal
-    whoismodal = new bootstrap.Modal(document.getElementById('whoislookup'));
-    headerModal = new bootstrap.Modal(document.getElementById('headerinspect'));
-    confirmModal = new bootstrap.Modal(document.getElementById('confirmDialog'));
-    clientEditor = new bootstrap.Modal(document.getElementById('clientEditor'));
-    document.getElementById('clientEditor').addEventListener('shown.bs.modal', event => {
-        // Autofocus
-        if ($('#clientEditorFilter')[0].offsetParent != null){
-            $('#clientEditorFilter')[0].focus();
-        }
-        if ($('#clientEditForm')[0].offsetParent != null){
-            $('#clientEditForm input')[0].focus();
-        }
-    })
-
-    if (cookie == 'client') {
-        $('a.navbar-brand').on('click', function (event) {
-            event.stopImmediatePropagation();
-            event.preventDefault();
-            loadClient(lastPath, false);
-            return false;
-        });
-    } else {
-        isAdmin = true;
-        $('a.navbar-brand').on('click', function (event) {
-            event.stopImmediatePropagation();
-            event.preventDefault();
-            loadAdmin(true);
-            return false;
-        });
-    }
-
-    // Get user defined fields for customer data
-    if (isAdmin){
-        fetchData("userfields.json",function(data){
-            if (typeof data === 'object'){
-                clientEditSet = Object.assign({}, clientEditSet, data);
-            }
-        });
-    }
-
-    // Security is handle by backend - this is just for easy display
-    if (cookie == 'client' || lastPath != 'dashboard') {
-        loadClient(lastPath, false);
-    } else {
-        loadAdmin(false);
-    }
-
-    // Generic action buttons in main ui
-    $('[data-btnaction]').each(function(idx,field){
-        $(field).on('click',function(event){
-            eval($(field).data('btnaction'));
-            event.preventDefault();
-            event.stopPropagation();
-            return false;
-        });
-    });
-
-    // Client editor
-    $('#clientTableEditor > tbody').on('click', 'button[data-editaction]', function(event){
-        event.stopImmediatePropagation();
-        event.preventDefault();
-
-        $('#clientEditor').addClass('confirmOpen');
-        var tr = $(this).closest('tr');
-        var skey = tr.data('key');
-        var hostname = tr.data('userdata').hostname;
-        showConfirm('<i class="bi bi-trash me-1"></i>Are you sure you want to delete this client?', '<br>'+hostname+'<br><br>', function (result) {
-            $('#clientEditor').removeClass('confirmOpen');
-            if (result) {
-                apiGeneric('/api/clients/' + hostname, 'DELETE', function (data) {
-                    showClientEditor();
-                });
-            }
-        });
-        return false;
-    }).on('click', 'tr', function(event){
-        event.preventDefault();
-        event.stopPropagation();
-        if (document.getSelection().type == 'Range'){
-            return false;
-        }
-        clientEdit($(this).data('userdata'),$(this).data('key'));
-        return false;
-    });
-
-    // user editor add new client
-    $('#newClient').on('click',function(event){
-        clientEdit(null,null);
-        event.preventDefault();
-        event.stopPropagation();
-        return false;
-    });
-});
-
-function fetchData(url, callbackf) {
-    $('#mainSpinner').remove();
-    $('#fetchSpinner').removeClass('d-none');
-
-    fetch(url)
-        .then(async (response) => {
-            const isJson = response.headers.get('content-type')?.includes('application/json');
-            const data = isJson ? await response.json() : null;
-            $('#fetchSpinner').addClass('d-none');
-            if (!response.ok) {
-                var error = (data && data.message) || response.status;
-                error += ' ' + response.statusText;
-                return Promise.reject(error);
-            }
-            if (typeof callbackf == 'function') {
-                callbackf(data);
-            }
-        })
-        .catch((error) => {
-            $('#fetchSpinner').addClass('d-none');
-            ajaxError('Failed to fetch/process data on: ' + url, error);
-            if (typeof callbackf == 'function') {
-                callbackf(null);
-            }
-        });
-}
-
-function apiGeneric(url, setmethod, callbackf, payload) {
-    $('#mainSpinner').remove();
-    $('#fetchSpinner').removeClass('d-none');
-    var options = {
-        method: setmethod
-    }
-    if (payload != undefined){
-        options['headers'] = {'Content-Type' : 'application/json'};
-        options['body'] = JSON.stringify(payload)
-    }
-
-    fetch(url, options).then(async (response) => {
-        const isJson = response.headers.get('content-type')?.includes('application/json');
-        const data = isJson ? await response.json() : await response.text();
-
-        $('#fetchSpinner').addClass('d-none');
-        if (!response.ok) {
-            var error = (data && data.message) || response.status;
-            error += ' ' + response.statusText;
-            return Promise.reject(error);
-        }
-        if (typeof callbackf == 'function') {
-            callbackf(data, response.ok);
-        }
-
-    }).catch((error) => {
-        $('#fetchSpinner').addClass('d-none');
-        ajaxError('Failed to call/process the API on: ' + url, error + '\nMethod:' + setmethod);
-        if (typeof callbackf == 'function') {
-            callbackf(null);
-        }
-    });
-}
-
-function ajaxError(message, tech) {
-    $('#alertmsg').addClass('d-none');
-    var replaceMent = {
-        'message' : message,
-        'tech' : tech,
-        'time' : new Date().toLocaleString()
-    };
-    $('#alertmsg [data-alertdata]').each(function(idx,field){
-        $(field).html(replaceMent[$(field).data('alertdata')]);
-    });
-    $('#alertmsg').removeClass('d-none');
-}
-
-function showClientEditor(loadClient=''){
-    $('#clientEditorTool').removeClass('d-none');
-    $('#clientEditor .modal-title span').html('');
-    // Reset the table
-    $('#clientEditForm').addClass('d-none');
-    $('#clientTableEditor tbody').html('');
-    $('#clientTableEditor thead').html('');
-    $('#clientTableView .dloading').removeClass('d-none');
-
-    // Filter clients input
-    $('#clientEditorFilter').off('search keyup').on('search keyup', function (event) {
-        filterClients($(this).val(),$('#clientTableEditor'));
-    });
-
-    fetchData('/api/clients/', function (data) {
-        $('#clientTableView .dloading').addClass('d-none');
-        if (data == null){
-            return;
-        }
-        var trhead = $('<tr>').appendTo('#clientTableEditor thead');
-        trhead.append('<th class="text-center tdactions sortth"><i class="bi bi-person-fill-check" title="Client online"></i></th>');
-        // Make headers for the user editor
-        $.each(clientEditSet, function(refKey, refSet){
-            trhead.append('<th class="sortth">'+refSet.name+'</th>');
-        });
-        // user actions
-        trhead.append('<th class="text-center tdactions">Delete</th>');
-
-        // Now add each user found
-        var trfound = null;
-        $.each(data, function (key, usrData) {
-            var trdata = $('<tr role="button" title="Edit client" data-key="'+key+'">' );
-            trdata.data('userdata',usrData);
-
-            if ('online' in usrData && usrData.online) {
-                trdata.append('<td class="text-center" data-blank="2"><i class="bi bi-check-circle-fill text-success"><span class="d-none">a</span></i></td>');
-            }else{
-                trdata.append('<td class="text-center" data-blank="2"><i class="bi bi-circle-fill text-body-tertiary"><span class="d-none">z</span></i></td>');
-            }
-
-            $.each(clientEditSet, function(refKey, refSet){
-                if (usrData[refKey] == undefined){
-                    trdata.append('<td data-blank="1"></td>');
-                }else{
-                    var fieldD = usrData[refKey];
-                    trdata.append('<td>'+fieldD+'</td>');
-                }
-            });
-            if (loadClient != '' && usrData['hostname'] == loadClient){
-                trfound = trdata;
-            }
-
-            // user actions
-            trdata.append(`<td class="text-center" data-blank="2"><button type="button" title="Delete client" data-editaction="clientTrash" class=" btn btn-sm btn-outline-primary"><i class="bi bi-trash-fill"></i></button></td>`);
-            // Append to main
-            trdata.appendTo('#clientTableEditor tbody');
-        });
-
-        // direct edit
-        if (trfound != null){
-            $('#clientTableView').addClass('d-none');
-            trfound.trigger('click');
-        }else{
-            $('#clientTableView').removeClass('d-none');
-        }
-        buildTableSort($('#clientTableEditor'),0);
-
-        // Prefilter with existing filter from main
-        if ($('#clientEditorFilter').val() != ""){
-            filterClients($('#clientEditorFilter').val(),$('#clientTableEditor'));
-        }else if ($('#clientFilter').val() != ""){
-            $('#clientEditorFilter').val($('#clientFilter').val());
-            filterClients($('#clientFilter').val(),$('#clientTableEditor'));
-        }
-    });
-    clientEditor.show();
-}
-
-function clientEdit(data,skey = ''){
-    $('#clientEditorTool').addClass('d-none');
-    var inner = $('#clientEditForm div.innerEdit');
-    $('#clientEditForm fieldset').removeAttr('disabled');
-    inner.empty();
-
-    var tokenReq = '';
-    var tokenField = 'Change secret/token';
-    var tokenFieldPH = 'Leave blank to keep existing token';
-    if (skey == null){
-        tokenReq = ' required';
-        tokenField = 'Secret/token';
-        tokenFieldPH = 'Secret/token client for login';
-        $('#clientEditor .modal-title span').html(' <i class="bi bi-chevron-right"></i> <i class="bi bi-person-plus-fill me-2"></i>Create new');
-    }else{
-        if ('hostname' in data){
-            $('#clientEditor .modal-title span').html(' <i class="bi bi-chevron-right"></i> ' + data.hostname);
-        }
-    }
-
-    // Build fields
-    var keysnotFound = [];
-    if (data != null){
-        keysnotFound = Object.keys(data);
-    }
-
-    // Fields we have
-    $.each(clientEditSet, function(refKey, refSet){
-        var curD = '';
-        var fieldReg = '';
-        // Remove from missing if we have the data
-        if (data != null && refKey in data) {
-            curD = data[refKey];
-            delete keysnotFound[keysnotFound.indexOf(refKey)];
-        }
-        if ('required' in refSet && refSet.required == true){
-            fieldReg = 'required';
-        }
-        inner.append(`
-            <div class="mb-3">
-                <label for="uedit_${refKey}" class="form-label">${refSet.name}</label>
-                <input type="${refSet.type}" class="form-control" id="uedit_${refKey}" name="${refKey}" value="${curD}" placeholder="${refSet.name}" ${fieldReg}>
-            </div>`);
-    });
-
-    // Data not found so add them
-    $.each(keysnotFound,function(item,val){
-        if (val != undefined && val != "online"){
-            var fieldReg = '';
-            if ('val' in clientEditSet && 'required' in clientEditSet[val] && clientEditSet[val].required == true){
-                fieldReg = 'required';
-            }
-            inner.append(`
-            <div class="mb-3">
-                <label for="uedit_${val}" class="form-label">${sysToUsrTxt(val)}</label>
-                <input type="string" class="form-control" id="uedit_${val}" name="${val}" value="${data[val]}" placeholder="${sysToUsrTxt(val)}" ${fieldReg}>
-            </div>`)
-        }
-    });
-
-    // Add secret token
-    inner.append(`
-        <label for="uedit_secret" class="form-label">${tokenField}</label>
-        <div class="mb-3 input-group">
-            <input type="text" autocomplete="one-time-code" class="form-control" id="uedit_secret" name="newsecret" value="" placeholder="${tokenFieldPH}" ${tokenReq}>
-            <button class="btn btn-primary" type="button" id="generatesecret" title="Auto generate new secret"><i class="bi bi-shuffle"></i></button>
-        </div>`);
-
-    // Generate a "random" secret
-    $('#generatesecret').off('click').on('click',function(event){
-        $('#uedit_secret').val(rnd(20, rnd.alphaUpper, rnd.alphaLower, rnd.num));
-        event.preventDefault();
-        event.stopPropagation();
-        return false;
-    });
-
-    // Back to overview
-    $('#clientEditBack').one('click', function (event) {
-        showClientEditor();
-    });
-
-    // Submit handling
-    $('#clientEditForm').off('submit').on('submit', function (event) {
-        // Validate hostname
-        var hn = $('#uedit_hostname');
-        if (hn.length > 0) {
-            var val = hn.val().toLowerCase();
-            hn.val(val);
-            if (!/^(?:[a-z0-9][a-z0-9-]{4,63}[a-z0-9]|[a-z0-9]{4,63})$/.test(val)) {
-                hn[0].setCustomValidity('Hostname must be 4-63 characters, lowercase, alphanumeric and hyphens only.');
-            } else {
-                // Check if hostname is taken
-                var isTaken = false;
-                $('#clientTableEditor tbody tr').each(function () {
-                    var rowData = $(this).data('userdata');
-                    var rowKey = $(this).data('key');
-                    // If editing, ignore self
-                    if (skey != null && rowKey == skey) return true;
-
-                    if (rowData && rowData.hostname == val) {
-                        isTaken = true;
-                        return false;
-                    }
-                });
-
-                if (isTaken) {
-                    hn[0].setCustomValidity('Hostname is already reserved by another client.');
-                } else {
-                    hn[0].setCustomValidity('');
-                }
-            }
-        }
-
-        $(this).addClass('was-validated');
-        if (!this.checkValidity()) {
-            event.preventDefault();
-            event.stopPropagation();
-            return false;
-        }
-
-        var json = {};
-        $('#clientEditForm input').each(function(){
-            if ($(this).val().trim() != ""){
-                json[$(this).attr('name')] = $(this).val();
-            }
-        });
-
-        // Update the existing secret?
-        if (skey != null){
-            json['secret'] = skey;
-            if (json['newsecret'] == ""){
-                delete json['newsecret'];
-            }
-        }else{
-            json['secret'] = json['newsecret'];
-            delete json['newsecret'];
-        }
-
-        $('#clientEditForm fieldset').attr('disabled',true);
-        // POST it
-        var hostname = $('#uedit_hostname').val();
-        apiGeneric('/api/clients/' + hostname, 'POST', function (data) {
-            showClientEditor();
-            loadAdmin(false);
-        },json);
-        return false;
-    }).removeClass('was-validated');
-    $('#clientTableView').addClass('d-none');
-    $('#clientEditForm').removeClass('d-none');
-    $('#clientEditForm input')[0].focus();
-}
-
-
-function loadClient(cPath, pop) {
-    $('#clientdashboard').empty();
-    if (adminTimer != null) {
-        window.clearInterval(adminTimer);
-        adminTimer = null;
-    }
-
-    // Get data and pop if successfull
-    fetchData('/api/tunnels/' + cPath, function (data) {
-        if (data == null){
-            return;
-        }
-        if (pop) {
-            history.pushState('/dashboard/c/' + cPath, null, '/dashboard/c/' + cPath + '/');
-        }
-        buildClientDash(data);
-    });
-
-    // server status automatic refresh
-    if (clientTimer == null) {
-        curRefresh = function() {
-            fetchData('/api/tunnels/' + cPath, buildClientDash);
-        }
-        clientTimer = setInterval(curRefresh, 30000);
-    }
-}
-
-function loadAdmin(pop) {
-    if (clientTimer != null) {
-        window.clearInterval(clientTimer);
-        clientTimer = null;
-    }
-
-    // Get data and pop if successfull
-    fetchData('/api/status', function (data) {
-        if (data == null){
-            return;
-        }
-        if (pop) {
-            history.pushState('/dashboard/', null, '/dashboard/');
-        }
-        buildAdminDash(data);
-    });
-
-    // server status automatic refresh
-    if (adminTimer == null) {
-        curRefresh = function() {
-            fetchData('/api/status', buildAdminDash);
-        }
-        adminTimer = setInterval(curRefresh, 30000);
-    }
-}
-
-// Quick format system vars
-function sysToUsrTxt(str) {
-    str = str.replaceAll('_', ' ');
-    str = str.charAt(0).toUpperCase() + str.slice(1);
-    if (typeof str == 'number') {
-        return '';
-    }
-    return str;
-}
-
-function formatData(str, key) {
-    if (str === null || str === undefined) {
-        return '';
-    }
-    if (key == 'lastActivity' || key == 'connected_at') {
-        return new Date(str).toLocaleString();
-    }
-    if (key == 'uptime') {
-        return formatUptime(str);
-    }
-    if (typeof str == 'number') {
-        return str.toLocaleString();
-    }
-    if (typeof str == "string" && str.match(/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/)){
-        return buildwhoislink(str);
-    }
-    return str;
-}
-
-function formatUptime(seconds) {
-    seconds = Number(seconds);
-    var d = Math.floor(seconds / (3600 * 24));
-    var h = Math.floor(seconds % (3600 * 24) / 3600);
-    var m = Math.floor(seconds % 3600 / 60);
-    var s = Math.floor(seconds % 60);
-
-    var parts = [];
-    if (d > 0) parts.push(d + 'd');
-    if (h > 0) parts.push(h + 'h');
-    if (m > 0) parts.push(m + 'm');
-    parts.push(s + 's');
-    return parts.join(' ');
-}
-
-function calcMemUsage(obj) {
-    var total = obj['total_mem'].replace(' MB', '');
-    var free = obj['free_mem'].replace(' MB', '');
-    return Math.round(((total - free) / total) * 100);
-}
-
-// Wrapper for the worst ui pretty mockery
-function specialData(obj, k, parent = null) {
-    if (parent == 'os') {
-        // Inject a progress bar
-        if (k == 'total_mem') {
-            var prc = calcMemUsage(obj);
-            return ('</li><li class="list-group-item"><div class="progress noRemove" style="height: 20px;"><div id="memgraph" class="progress-bar noRemove" role="progressbar" style="width: ' + prc + '%;">' + prc + '%</div></div></li>');
-        }
-        if (k == 'cpus') {
-            noCpus = obj[k];
-        }
-    }
-    if (parent == 'load_avg') {
-        var prc = Math.round((obj[k] / noCpus) * 100);
-        return ('<div class="w-100 progress noRemove position-absolute bottom-0 start-50 translate-middle-x" style="height: 2px;"><div class="progress-bar noRemove" role="progressbar" style="width: ' + prc + '%;"></div></div>');
-    }
-
-    return '';
-}
-
-function updateTime() {
-    $('#lastudpated').text(new Date().toLocaleString());
-}
-
-// Build main UI/Cards
-function buildDashCards(data, target) {
-    var noclients = totalClients = 0;
-    var unmapped = Object.keys(data);
-
-    // build by template order
-    $.each(templates, function (key, templateSet){
-        // Not in template
-        if (!(key in data)){
-            return true;
-        }
-        unmapped = unmapped.filter(item => item !== key);
-        var dataSet = data[key];
-
-        // Updated cards --------------------
-        if ($('#dashcard_' + key).length) {
-            // Last 10 client requests is special
-            if (target == 'clientdashboard' && key == 'stats') {
-                buildRequestTable(dataSet.last10request);
-                delete dataSet.last10request;
-            }
-
-            // Update clients data/count
-            if (target == 'serverdashboard' && key == 'clients') {
-                noclients = Object.keys(dataSet).length;
-                buildAdminClientList(dataSet);
-            } else {
-                updateUiItem(key, dataSet);
-            }
-
-            // Remove any non updated items
-            $('#dashcard_' + key + ' span.udatedata:not(.updated)').parent().remove();
-
-            // continue to the next entry and skip the below updating
-            return;
-        }
-
-        // Make the new cards --------------------
-        if (target == 'serverdashboard' && key == 'clients') {
-            var clon = $($('#clientlisttemplate').clone().contents());
-        }else{
-            var clon = $($('#cardtemplate').clone().contents());
-        }
-        clon.find('.cardmainicon').addClass(templateSet.icon);
-        clon.find('.card-title').text(templateSet.title);
-
-        var listGroup = clon.find('.list-group');
-
-        // Last 10 requests is special
-        var updateClientReq=false;
-        if (target == 'clientdashboard' && key == 'stats') {
-            updateClientReq = dataSet.last10request;
-            listGroup.after($($('#requesttemplate').clone().contents()));
-            delete dataSet.last10request;
-        }
-
-        // createfor clients
-        var buildclientlist = false;
-        if (target == 'serverdashboard' && key == 'clients') {
-            noclients = Object.keys(dataSet).length;
-            buildclientlist = true;
-        } else {
-            // Standard data
-            listGroup.append(buildUlItems(dataSet, 0, key));
-        }
-
-        // Remove all empty
-        clon.find('.removeMe').remove();
-        clon.find(':empty:not(i,.noRemove)').remove();
-        clon.prop('id', 'dashcard_' + key);
-        $('#' + target).append(clon);
-
-        if (updateClientReq !== false){
-            buildRequestTable(updateClientReq);
-        }
-        // Update client data
-        if (buildclientlist){
-            buildAdminClientList(dataSet);
-
-            // Editor
-            $('#editclients').on('click',function(){showClientEditor()});
-
-            // Setup click handlers for all data action
-            $('#clientList table').on('click', 'a[data-loadclient]', function() {
-                loadClient($(this).data('loadclient'),true);
-                event.stopImmediatePropagation();
-                event.preventDefault();
-                return false;
-            });
-            $('#clientFilter').on('search keyup', function (event) {
-                filterClients($(this).val(),$('#clientList table'));
-            });
-        }
-        if (target == 'clientdashboard' && key == 'basic' && isAdmin == true) {
-            $('#dashcard_basic .card-title').append(`<div class="btn-group float-end me-3" role="group">
-                <a href="//`+ dataSet.id + '.' + window.location.hostname+`" target="_blank" title="Open client web" class="btn btn-sm btn-outline-primary"><i class="bi bi-window"></a></i>
-                <a href="#" title="Edit client" data-editclient="` + dataSet.id + `" class="btn btn-sm btn-outline-primary"><i class="bi bi-pencil-fill "></a></i>
-                <a href="#" title="Disconnect client" data-disconnectclient="` + dataSet.id + `" class="btn btn-sm btn-outline-primary"><i class="bi bi-door-closed-fill"></i></a>
-            </div>`);
-        }
-
-        // "Global" client actions
-        $('#clientList table, #clientdashboard').on('click', 'a[data-disconnectclient]', function(event) {
-            disconnectClient($(this).data('disconnectclient'));
-            event.stopImmediatePropagation();
-            event.preventDefault();
-            return false;
-        }).on('click', 'a[data-editclient]', function(event) {
-            showClientEditor($(this).data('editclient'));
-            event.stopImmediatePropagation();
-            event.preventDefault();
-            return false;
-        });
-
-        // "Global" whois lookup
-        $('#clientList table, #clientdashboard').on('click', 'a[data-whoislookup]', function(event) {
-            whoislookup($(this).data('whoislookup'));
-            event.stopImmediatePropagation();
-            event.preventDefault();
-            return false;
-        });
-    });
-
-    // Find total clients
-    var pbar = '';
-    if ('totalClients' in data){
-        unmapped = unmapped.filter(item => item !== 'totalClients');
-        totalClients = data.totalClients;
-        if (totalClients == 0 || noclients == 0){
-            $('#noclientbar > div').css('width','0%');
-        }else{
-            $('#noclientbar > div').css('width',((noclients/totalClients)*100)+'%');
-        }
-    }
-
-    $('#noclients').html(noclients+ " of " +totalClients);
-
-    // Show client filtering?
-    if (noclients > 10) {
-        $('#clientList').addClass('filter');
-        $('#clientFilter').removeClass('d-none');
-        filterClients($('#clientFilter').val(),$('#clientList table'));
-    } else {
-        $('#clientFilter').addClass('d-none');
-        $('#clientList').removeClass('filter');
-        $('#clientList table tbody tr').removeClass('d-none');
-    }
-
-    // Anything not mapped
-    if (unmapped.length > 0){
-        console.error('Found unused api data: ' + unmapped.toString());
-    }
-
-    // Cleanup and update
-    $('#' + target + ' span.udatedata.updated').removeClass('updated');
-    $('#' + target + ' div.servercard .list-group-item.haschildren:last-child').remove();
-    updateTime();
-}
-
-function filterClients(keyword,tableid) {
-    if (keyword == undefined){
-        return;
-    }
-    var tbody = tableid.find('tbody');
-    tbody.find('.trlastChild').removeClass('trlastChild');
-
-    // Cleanup if no filter is applived
-    if (keyword == '') {
-        tbody.find('tr.norowsfound').remove();
-        // Remove all active highlights
-        tbody.find('td.highlactive').each(function(){
-            $(this).html($(this).text()).removeClass('.highlactive')
-        });
-        tbody.find('tr').removeClass('d-none');
-        return;
-    }
-
-    keyword = keyword.toLowerCase();
-    var anyhits = false;
-
-    var prevTrIdx = -1;
-    var trHit = false;
-    var trpar = null;
-    tbody.find('tr:not(.norowsfound) td:not([data-blank])').each(function () {
-        trpar = $(this).parent();
-        var newTrIdx = trpar.index();
-
-        // New tr being searched so we hide or show the previous row
-        if (newTrIdx != prevTrIdx){
-            if (prevTrIdx != -1){
-                if (trHit){
-                    trpar.prev().removeClass('d-none');
-                }else{
-                    trpar.prev().addClass('d-none');
-                }
-            }
-            trHit = false;
-            prevTrIdx = newTrIdx;
-        }
-
-        // Search the actual td content
-        var text = $(this).text();
-        var indexPos = text.toLowerCase().indexOf(keyword);
-
-        // If we have a match: highlight it and set the trHit to indicate we have something on this tr
-        if (indexPos != -1) {
-            trHit = anyhits = true;
-            $(this).html(text.substring(0,indexPos)+ '<mark>'+text.substring(indexPos,indexPos+keyword.length)+'</mark>'+text.substring(indexPos+keyword.length)).addClass('highlactive');
-        } else {
-            // Remove any prev highlight it no hits
-            if ($(this).hasClass('highlactive')){
-                $(this).html($(this).text()).removeClass('highlactive')
-            }
-        }
-    });
-
-    // Handle the result from the above loop
-    if (trHit){
-        trpar.removeClass('d-none');
-    }else{
-        trpar.addClass('d-none');
-    }
-
-    // We found something
-    if (anyhits){
-        tbody.find('tr.norowsfound').remove();
-        tbody.find('tr:not(.d-none)').last().addClass('trlastChild');
-        return;
-    }
-
-    var safekeyword = $('<div>').text(keyword).html();
-    if (!tbody.find('tr.norowsfound').length){
-        var colspan = tbody.find('tr:first-child > td').length;
-        tbody.append('<tr class="norowsfound pe-none user-select-none"><td colspan="'+colspan+'" class="text-center pb-3 pt-3"><i class="bi bi-binoculars-fill"></i> No matches for <kbd>'+safekeyword+'</kbd></td></tr>');
-        tbody.find('tr:not(.d-none)').last().addClass('trlastChild');
-    }else{
-        tbody.find('tr.norowsfound  > td >  kbd').html(safekeyword);
-    }
-}
-
-function buildAdminClientList(dataSet) {
-    var tbody = $('#clientList').find('tbody');
-    tbody.empty();
-    if (Object.keys(dataSet).length == 0){
-        $('#clientList').addClass('d-none');
-        return false;
-    }
-    // Build the sets
-    $.each(dataSet, function (hostname, data) {
-        var trow = $(`
-            <tr><td><a href="/dashboard/c/` + hostname + `" data-loadclient=` + hostname + ` title="Show client info">` + hostname + `</a></td>
-            <td>` + buildwhoislink(data.ip_adr) + `</td>
-            <td>` + formatData(data.uptime, 'uptime') + `</td>
-            <td>` + formatData(data.lastActivity, 'lastActivity') + `</td>
-            <td class="text-end pe-2 tdactions" data-blank="2">
-                <div class="btn-group" role="group">
-                    <a href="//`+ hostname + '.' + window.location.hostname+`" target="_blank" title="Open client web" class="btn btn-sm btn-outline-primary"><i class="bi bi-window"></a></i>
-                    <a href="#" title="Edit client" data-editclient="` + hostname + `" class="btn btn-sm btn-outline-primary"><i class="bi bi-pencil-fill "></a></i>
-                    <a href="#" title="Disconnect client" data-disconnectclient="` + hostname + `" class="btn btn-sm btn-outline-primary"><i class="bi bi-door-closed-fill"></i></a>
-                </div>
-            </td>`);
-        tbody.append(trow);
-    });
-    $('#clientList').removeClass('d-none');
-
-    buildTableSort($('#clientList table'),0);
-}
-
-function disconnectClient(hostname){
-    showConfirm('<i class="bi bi-door-closed me-1"></i>Confirm disconnect client&hellip;', 'Are you sure you want to disconnect "' + hostname + '"?', function (result) {
-        if (result) {
-            apiGeneric('/api/tunnels/' + hostname, 'DELETE', function (data) {
-                loadAdmin(false);
-            });
-        }
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        return false;
-    });
-}
-
-function showConfirm(header, body, callbackf) {
-    $('#confirmDialog .modal-title').html(header);
-    $('#confirmDialog .modal-body').html(body);
-    $('#confirmDialog').data('returnVal', false);
-    // Native listner - cash.js does not work with bootstap custom events
-    $('#confirmDialogYes').one('click', function () {
-        $('#confirmDialog').data('returnVal', true);
-        confirmModal.hide();
-    });
-    document.getElementById('confirmDialog').addEventListener('hidden.bs.modal', function modalListner(event) {
-        document.getElementById('confirmDialog').removeEventListener('hidden.bs.modal', modalListner);
-        callbackf($('#confirmDialog').data('returnVal'));
-    });
-    confirmModal.show();
-}
-
-function buildRequestTable(dataSet) {
-    if (dataSet.length == 0){
-        $('#requestTable').addClass('d-none');
-        return;
-    }
-    $('#requestTable tbody, #requestTable thead').empty();
-
-    // make th from data set
-    var th = '<tr>';
-    Object.keys(dataSet[0]).map(function (key, index) {
-        th += '<th>' + sysToUsrTxt(key) + '</th>';
-    });
-    th += '</tr>';
-    $('#requestTable thead').append(th);
-    // Container able
-
-    var tbody = $('#requestTable tbody');
-    $.each(dataSet, function (x, reqdat) {
-        var tr = $('<tr>');
-        $.each(reqdat, function (key, celldat) {
-            // Show headers
-            if (key == 'headers') {
-                var headlink = $('<a href="#" class="btn btn-sm btn-outline-primary"><i class="bi bi-card-heading"></i></a>');
-                $(headlink).on('click', function (event) {
-                    var dlHtml = '<dl class="row">';
-                    // Append main data
-                    $.each(reqdat, function (keydl, datdl) {
-                        if (keydl != 'headers') {
-                            dlHtml += '<dt class="col-sm-3">' + sysToUsrTxt(keydl) + '</dt><dd class="col-sm-9 techdata">' + datdl + '</dd></dt>';
-                        }
-                    });
-                    dlHtml += '</dl><hr><dl class="mb-0 row">';
-                    // Headers
-                    $.each(celldat, function (keydl, datdl) {
-                        dlHtml += '<dt class="col-sm-3">' + keydl + '</dt><dd class="col-sm-9 techdata">' + datdl + '</dd></dt>';
-                    });
-                    dlHtml += '</dl>';
-                    $('#headerinspect div.modal-body').html(dlHtml);
-
-                    headerModal.show();
-                    event.stopImmediatePropagation();
-                    event.preventDefault();
-                    return false;
-                });
-                tr.append($('<td class="text-center tdactions">').append(headlink));
-                return true;
-            }
-
-            // Format timestamp
-            if (key == 'reqTime') {
-                celldat = new Date(celldat).toLocaleString();
-            }
-            if (key == 'ip') {
-                celldat = buildwhoislink(celldat);
-            }
-            tr.append('<td class="techdata">' + celldat + '</td>');
-        });
-        tbody.append(tr);
-    });
-}
-
-// Update just values not entire UI
-function updateUiItem(parent, data) {
-    $.each(data, function (key, dataSet) {
-        // typeof null is 'object': treat null as a plain (empty) value, like buildUlItems does
-        if (dataSet !== null && typeof dataSet == 'object') {
-            updateUiItem(key, dataSet);
-        } else {
-            var item = $('#datavalue_' + makeSafeStr(parent) + '_' + makeSafeStr(key));
-            if (!item.length) {
-                // Todo add item?
-                console.log(key + ' not found in dash');
-                return false;
-            }
-            item.addClass('updated');
-            if (parent == 'load_avg') {
-                var prc = Math.round((dataSet / noCpus) * 100);
-                item.next()
-                    .find('div.progress-bar')
-                    .css('width', prc + '%');
-                return true;
-            }
-            if (key == 'total_mem') {
-                var prc = calcMemUsage(data);
-                $('#memgraph')
-                    .css('width', prc + '%')
-                    .text(prc + '%');
-                return true;
-            }
-            item.html(formatData(dataSet, key));
-        }
-    });
-}
-
-function buildUlItems(obj, level = 0, parent = null) {
-    var k;
-    var strReturn = '';
-    if (obj instanceof Object) {
-        for (k in obj) {
-            var hasChildren = '';
-            if (obj.hasOwnProperty(k) && obj[k] !== null && obj[k].length !== 0 && typeof obj[k] == 'object') {
-                hasChildren = ' haschildren';
-            }
-            strReturn += '<li class="list-group-item d-flex justify-content-between align-items-start ps-' + level + ' datalist-' + level + '' + hasChildren + '">';
-            if (!Array.isArray(obj)) {
-                strReturn += sysToUsrTxt(k);
-            } else {
-                if (parent == 'load_avg') {
-                    var items = ['1 min.', '5 min.', '15 min.'];
-                    strReturn += items[k];
-                } else {
-                    strReturn += '&nbsp;';
-                }
-            }
-            // find children
-            if (hasChildren != '') {
-                strReturn += buildUlItems(obj[k], level + 3, k);
-            } else {
-                strReturn += '<span class="udatedata" id="datavalue_' + makeSafeStr(parent) + '_' + makeSafeStr(k) + '">' + formatData(obj[k], k) + '</span>';
-                strReturn += specialData(obj, k, parent);
-            }
-            strReturn += '</li>';
-        }
-    }
-    return strReturn;
-}
-
-function buildClientDash(data) {
-    if (data == null){
-        return;
-    }
-    $('#serverdashboard').addClass('d-none');
-    $('#mainheader').text(data.basic.id+'.'+window.location.hostname);
-    buildDashCards(data, 'clientdashboard');
-    updateTime();
-    $('#clientdashboard').removeClass('d-none');
-    if (isAdmin) {
-        $('#backBtn').removeClass('d-none');
-    }
-}
-
-function buildAdminDash(data) {
-    if (data == null){
-        return;
-    }
-    $('#backBtn').addClass('d-none');
-    $('#clientdashboard').addClass('d-none');
-    $('#mainheader').html('<i class="bi bi-shield-check me-1"></i>admin');
-    buildDashCards(data, 'serverdashboard');
-    updateTime();
-    $('#serverdashboard').removeClass('d-none');
-}
-
-function getCookie(cname) {
-    var name = cname + '=';
-    var decodedCookie = decodeURIComponent(document.cookie);
-    var ca = decodedCookie.split(';');
-    for (var i = 0; i < ca.length; i++) {
-        var c = ca[i];
-        while (c.charAt(0) == ' ') {
-            c = c.substring(1);
-        }
-        if (c.indexOf(name) == 0) {
-            return c.substring(name.length, c.length);
-        }
-    }
-    return '';
-}
-
-function makeSafeStr(strv){
-    strv = String(strv);
-    return strv.replace(/\W/g, '');
-}
-
-function toogleDarkMode(){
-    var now = new Date();
-    var time = now.getTime();
-    var expireTime = time + 1000*36000;
-    now.setTime(expireTime);
-
-    if ($('html').attr('data-bs-theme') == 'dark'){
-        $('html').attr('data-bs-theme','light');
-        document.cookie = 'darkmode=0;expires='+now.toUTCString()+';path=/';
-    }else{
-        $('html').attr('data-bs-theme','dark');
-        document.cookie = 'darkmode=1;expires='+now.toUTCString()+';path=/';
-    }
-    $('i.modeicon').toggleClass('bi-moon bi-sun');
-}
-
-// Sort a table ;)
-function tableSorter(table,thindx,sortDir){
-    thindx = thindx + 1;
-    var list = [];
-    var blankList = [];
-    var tbody = table.find('tbody');
-    tbody.find('tr td:nth-child('+thindx+')').each(function(){
-        if ($(this).data('blank') == 1){
-            blankList.push([$(this).text(),$(this).parent().clone(true)])
-            return true;
-        }
-        list.push([$(this).text(),$(this).parent().clone(true)]);
-    });
-    list.sort(function(a, b) {
-        if (!sortDir){
-            if (a[0] > b[0]) {
-                return -1;
-            }
-            if (a[0] < b[0]) {
-                return 1;
-            }
-        }else{
-            if (a[0] < b[0]) {
-                return -1;
-            }
-            if (a[0] > b[0]) {
-                return 1;
-            }
-        }
-        return 0;
-    });
-    tbody.empty();
-    if (!sortDir){
-        $.each(blankList, function(tkey, trdata){
-            tbody.append(trdata[1]);
-        });
-        $.each(list, function(tkey, trdata){
-            tbody.append(trdata[1]);
-        });
-    }else{
-        $.each(list, function(tkey, trdata){
-            tbody.append(trdata[1]);
-        });
-        $.each(blankList, function(tkey, trdata){
-            tbody.append(trdata[1]);
-        });
-    }
-}
-function buildwhoislink(ipadr){
-    if (isAdmin){
-        return `<a href="#" title="Local Whois lookup" data-whoislookup="` + ipadr + `">` + ipadr + `</a><a href="https://www.whois.com/whois/` + ipadr + `" target="_blank" title="Whois IP lookup external"><i class="ps-1 bi bi-box-arrow-up-right"></i></a>`;
-    }else{
-        return `<a href="https://www.whois.com/whois/` + ipadr + `" target="_blank" title="Whois IP lookup external">`+ipadr+`<i class="ps-1 bi bi-box-arrow-up-right"></i></a>`;
-    }
-}
-
-function whoislookup(ipadr){
-    fetchData('/api/whoisip/' + ipadr, function (data) {
-        if (data == null || ! 'result' in data || data.result == null){
-            // Nothing found
-            return;
-        }
-        $('#whoisdata').html(data.result.trim());
-        whoismodal.show();
-    });
-}
-
-function buildTableSort(table,doSort){
-    table.each(function(){
-        var table = $(this);
-        table.find('th').each(function(id,it){
-            if ($(this).hasClass('sortth')){
-                $(this).off('click touch').on('click touch',function(event){
-                    // Dont sort when we have nothing to sort
-                    if (table.find('tr.norowsfound').length){
-                        return false;
-                    }
-                    // if not actively sorted when cliccking we don't change sort direction when clicking it
-                    if ($(this).hasClass('activesort')){
-                        tableSorter(table,id,$(this).hasClass('sortdir'));
-                        $(this).toggleClass('sortdir');
-                    }else{
-                        table.find('th.activesort').removeClass('activesort');
-                        tableSorter(table,id,!$(this).hasClass('sortdir'));
-                        $(this).addClass('activesort');
-                    }
-                });
-            }
-        })
-    });
-
-    // Active sorted or not - if already sorted then resort the same way again
-    var curItem = $(table).find('th.activesort');
-    var curSortIDX = curItem.index();
-    if (curSortIDX > -1){
-        tableSorter(table,curSortIDX,!curItem.hasClass('sortdir'));
-    }else{
-        $(table.find('th')[doSort]).trigger('click');
-    }
-}

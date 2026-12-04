@@ -3,30 +3,47 @@
 	<head>
 		<meta charset="utf-8">
 		<meta name="viewport" content="width=device-width, initial-scale=1">
-		<!-- Bootstrap CSS -->
-		<link href="//cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-T3c6CoIi6uLrA9TneNEoa7RxnatzjcDSCmG1MXxSR1GAsXEV/Dwwykc2MPK8M2HN" crossorigin="anonymous">
-		<link rel="stylesheet" href="//cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+		<meta name="color-scheme" content="light dark">
 		<link rel="icon" type="image/png" href="_FAVICONPNG_">
 		<link rel="shortcut icon" href="_FAVICON_" type="image/x-icon">
 		<title>_SITETITLE_: 404 Not Found</title>
-		<script>
-			if (window.matchMedia('(prefers-color-scheme: dark)').matches){
-				document.documentElement.setAttribute('data-bs-theme', 'dark');
+		<style>
+			:root { --bg: #f4f5f7; --card: #fff; --fg: #1b1f24; --dim: #5f6b7a; --line: #dde1e6; --accent: #b7791f; }
+			@media (prefers-color-scheme: dark) {
+				:root { --bg: #0f1215; --card: #171b20; --fg: #e6e9ed; --dim: #949fab; --line: #2a3038; --accent: #e6b450; }
 			}
-		</script>
+			* { box-sizing: border-box; }
+			html, body { height: 100%; margin: 0; }
+			body {
+				display: grid;
+				place-items: center;
+				padding: 24px;
+				background: var(--bg);
+				color: var(--fg);
+				font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+			}
+			main {
+				width: 100%;
+				max-width: 420px;
+				padding: 32px;
+				border: 1px solid var(--line);
+				border-top: 4px solid var(--accent);
+				border-radius: 10px;
+				background: var(--card);
+				text-align: center;
+			}
+			img { width: 40px; height: 40px; object-fit: contain; }
+			.code { margin: 12px 0 0; color: var(--accent); font-size: 56px; font-weight: 700; line-height: 1; letter-spacing: -1px; }
+			h1 { margin: 8px 0 12px; font-size: 20px; font-weight: 600; }
+			p { margin: 0; color: var(--dim); }
+		</style>
 	</head>
-	<body class="bg-body-tertiary">
+	<body>
 		<main>
-			<div class="position-absolute top-50 start-50 translate-middle text-center">
-				<div class="alert alert-warning shadow-sm p-4">
-					<img width="40" height="40" class="logo shadow-sm border p-1 bg-secondary-subtle border-secondary-subtle rounded position-absolute top-0 start-100 translate-middle" src="_LOGOURL_"/>
-					<i class="bi bi-binoculars-fill fs-1"></i>
-					<h3 class="display-3">404 Not Found</h1>
-					<hr>
-					<pre class="text-body-secondary"><script>document.currentScript.parentElement.textContent = document.location.href;</script></pre>
-					</script>
-				</div>
-			</div>
+			<img src="_LOGOURL_" alt="">
+			<p class="code">404</p>
+			<h1>Not Found</h1>
+			<p>There is nothing here. Check the address, or the tunnel may be offline.</p>
 		</main>
 	</body>
 </html>
