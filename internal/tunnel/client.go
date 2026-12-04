@@ -100,7 +100,7 @@ func NewClient(opts ClientOptions) *Client {
 
 	c.proxy = &httputil.ReverseProxy{
 		Rewrite:       c.rewrite,
-		Transport:     c.transport,
+		Transport:     sharedPoolTransport{c.transport},
 		FlushInterval: -1, // stream responses (SSE, long polling) without buffering
 		ModifyResponse: func(resp *http.Response) error {
 			c.finishRequest(resp.Request.Context(), resp.StatusCode)
@@ -208,6 +208,26 @@ func (c *Client) Stats() map[string]any {
 	stats["last10request"] = reqs
 	stats["lastActivity"] = lastAct
 	return stats
+}
+
+// sharedPoolTransport lets WebSocket upgrades use the same tunnel sockets as other requests.
+// http.Transport sends a request with "Upgrade: websocket" through a separate HTTP/1-only pool, so
+// it cannot reuse the sockets that ordinary requests left idle in the transport. Those hold every
+// tunnel socket once a page has loaded, and the upgrade would wait for a socket forever. The
+// upgrade header is sent under a lowercase name, which the transport does not look up but the app
+// reads the same, since header names are case-insensitive. The transport handles the 101 response
+// the same way whichever pool the socket came from.
+type sharedPoolTransport struct{ t *http.Transport }
+
+func (s sharedPoolTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	up, ok := r.Header["Upgrade"]
+	if !ok || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return s.t.RoundTrip(r)
+	}
+	out := r.Clone(r.Context())
+	delete(out.Header, "Upgrade")
+	out.Header["upgrade"] = up
+	return s.t.RoundTrip(out)
 }
 
 // HandleRequest proxies an HTTP request, including protocol upgrades such as WebSockets, over the tunnel.

@@ -171,7 +171,7 @@ func newBackend(t *testing.T) *httptest.Server {
 			return
 		}
 		defer conn.Close()
-		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\nX-Seen-Real-IP: %s\r\n\r\n", r.Header.Get("X-Real-IP"))
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: %s\r\nConnection: Upgrade\r\nX-Seen-Real-IP: %s\r\n\r\n", r.Header.Get("Upgrade"), r.Header.Get("X-Real-IP"))
 		brw.Flush()
 		io.Copy(conn, brw) // echo
 	})
@@ -287,6 +287,54 @@ func TestTunnelProxying(t *testing.T) {
 			t.Fatalf("status %d body %s", resp.StatusCode, body)
 		}
 	})
+}
+
+// After ordinary requests every tunnel socket sits idle in the tunnel's HTTP transport. An
+// upgrade request uses another connection pool there (HTTP/1 only), so it could not reuse them
+// and waited for a free socket forever: browsers' WebSockets never opened after a page load.
+func TestWebSocketAfterRequestsGetsASocket(t *testing.T) {
+	e := newTestEnv(t, nil)
+	be := newBackend(t)
+	e.openTunnel("/?new", map[string]string{"X-Client-Key": testKey}, backendAddr(be), 3)
+	host := "myhost1." + testDomain
+
+	// Each round loads "a page" with parallel requests, so every free socket ends up in the
+	// transport's idle pool, and then opens a WebSocket that stays open, like a browser tab.
+	for round := 0; round < 2; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 3-round; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				readBody(t, e.do("GET", host, "/stream", nil, nil))
+			}()
+		}
+		wg.Wait()
+
+		conn, err := net.Dial("tcp", backendAddr(e.http))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		// "websocket" matters: Go only uses the separate HTTP/1 pool for that upgrade
+		fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", host)
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != 101 || resp.Header.Get("Upgrade") != "websocket" {
+			t.Fatalf("round %d: upgrade after ordinary requests: resp %v err %v", round, resp, err)
+		}
+		io.WriteString(conn, "ping")
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+			t.Fatalf("round %d: echo %q err %v", round, buf, err)
+		}
+	}
+
+	// The third socket still serves ordinary requests while both WebSockets are open.
+	if resp := e.do("GET", host, "/headers", nil, nil); resp.StatusCode != 200 {
+		t.Fatalf("request after the websockets: %d", resp.StatusCode)
+	}
 }
 
 func TestFailedLoginsAreBlocked(t *testing.T) {
