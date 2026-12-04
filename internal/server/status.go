@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,7 +95,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []string
 			CPUUsage:   cpuUsage(),
 			Uptime:     int64(time.Since(s.startedAt).Seconds()),
 			Exec:       exe,
-			Self:       strings.Join(os.Args, " "),
+			Self:       strings.Join(maskSecretArgs(os.Args), " "),
 			PID:        os.Getpid(),
 			GoVersion:  runtime.Version(),
 			Goroutines: runtime.NumGoroutine(),
@@ -123,6 +124,32 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []string
 			"repository":  map[string]string{"type": "git", "url": "git@github.com:LazeMSS/tunnelout-server.git"},
 		},
 	})
+}
+
+// secretFlags are the CLI flags whose values must not be shown in the status.
+var secretFlags = map[string]bool{"apikey": true, "ak": true, "dashboard-pass": true, "dp": true}
+
+// maskSecretArgs returns a copy of args with the values of secret flags replaced, in both the
+// "-flag value" and the "-flag=value" form.
+func maskSecretArgs(args []string) []string {
+	out := slices.Clone(args)
+	for i := 0; i < len(out); i++ {
+		a := out[i]
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if !secretFlags[name] {
+			continue
+		}
+		if hasValue {
+			out[i] = a[:strings.IndexByte(a, '=')+1] + "***"
+		} else if i+1 < len(out) {
+			out[i+1] = "***"
+			i++
+		}
+	}
+	return out
 }
 
 /* The helpers below read /proc on Linux and return zero values elsewhere. */

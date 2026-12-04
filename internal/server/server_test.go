@@ -571,6 +571,18 @@ func TestLoginAttemptsPerIPv6Network(t *testing.T) {
 	}
 }
 
+func TestMaskSecretArgs(t *testing.T) {
+	in := []string{"./tunnelout-server", "--dashboard-pass", "PW1", "-dp=PW2", "--apikey=KEY1", "-ak", "KEY2", "--port", "443", "--debug"}
+	got := strings.Join(maskSecretArgs(in), " ")
+	want := "./tunnelout-server --dashboard-pass *** -dp=*** --apikey=*** -ak *** --port 443 --debug"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if in[2] != "PW1" {
+		t.Fatal("the input was modified")
+	}
+}
+
 func TestLoginBlocking(t *testing.T) {
 	e := newTestEnv(t, nil)
 	h := map[string]string{"User-Agent": "tunnelout/1.0", "X-Client-Key": "WRONGKEY"}
