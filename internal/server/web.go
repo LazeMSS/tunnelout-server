@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -120,8 +121,11 @@ func readJSONBody(r *http.Request, v any) error {
 
 /* [AUTH] ------------------------------------------------------------------------------------------ */
 
+// constEq compares two secrets in constant time. ConstantTimeCompare returns early when the
+// lengths differ, which would reveal the secret's length; comparing hashes avoids that.
 func constEq(a, b string) bool {
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ha, hb := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 // basicAuthMatches checks a "Basic base64(user:pass)" header value.
