@@ -1021,7 +1021,7 @@ function buildUlItems(obj, level = 0, parent = null) {
     if (obj instanceof Object) {
         for (k in obj) {
             var hasChildren = '';
-            if (obj.hasOwnProperty(k) && obj[k].length !== 0 && typeof obj[k] == 'object') {
+            if (obj.hasOwnProperty(k) && obj[k] !== null && obj[k].length !== 0 && typeof obj[k] == 'object') {
                 hasChildren = ' haschildren';
             }
             strReturn += '<li class="list-group-item d-flex justify-content-between align-items-start ps-' + level + ' datalist-' + level + '' + hasChildren + '">';

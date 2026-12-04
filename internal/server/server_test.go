@@ -275,6 +275,17 @@ func TestTunnelProxying(t *testing.T) {
 	})
 }
 
+// Without a configured domain the status must not contain null values: the dashboard's
+// buildUlItems reads .length of every value and crashed on "valid_hosts": null.
+func TestStatusWithoutDomainHasNoNulls(t *testing.T) {
+	e := newTestEnv(t, func(c *config.Config) { c.Domain = "" })
+	resp := e.do("GET", "styrdithus.dk", "/api/status", map[string]string{"Authorization": basic(dashUser, dashPass)}, nil)
+	body := readBody(t, resp)
+	if resp.StatusCode != 200 || strings.Contains(body, "null") {
+		t.Fatalf("status %d body %s", resp.StatusCode, body)
+	}
+}
+
 // Devices behind some tunnels close idle connections quickly. The tunnel client then closes
 // its tunnel socket too, and the server must not hand such a dead socket to a request.
 func TestTunnelBackendClosesIdleConnections(t *testing.T) {

@@ -42,7 +42,7 @@ type statusOS struct {
 }
 
 type statusConfig struct {
-	ValidHosts  []string       `json:"valid_hosts"`
+	ValidHosts  []string       `json:"valid_hosts,omitempty"` // node left it out (undefined) without a domain; null breaks the dashboard
 	LandingPage string         `json:"landing_page"`
 	Schema      string         `json:"schema"`
 	Arguments   *config.Config `json:"arguments"`
