@@ -565,6 +565,9 @@ function sysToUsrTxt(str) {
 }
 
 function formatData(str, key) {
+    if (str === null || str === undefined) {
+        return '';
+    }
     if (key == 'lastActivity' || key == 'connected_at') {
         return new Date(str).toLocaleString();
     }
@@ -986,7 +989,8 @@ function buildRequestTable(dataSet) {
 // Update just values not entire UI
 function updateUiItem(parent, data) {
     $.each(data, function (key, dataSet) {
-        if (typeof dataSet == 'object') {
+        // typeof null is 'object': treat null as a plain (empty) value, like buildUlItems does
+        if (dataSet !== null && typeof dataSet == 'object') {
             updateUiItem(key, dataSet);
         } else {
             var item = $('#datavalue_' + makeSafeStr(parent) + '_' + makeSafeStr(key));
