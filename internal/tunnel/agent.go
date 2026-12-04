@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -139,19 +140,40 @@ func (a *TunnelAgent) Listen() (int, error) {
 	return port, nil
 }
 
+// isTemporaryAcceptError reports errors that a later Accept can recover from, such as running
+// out of file descriptors. net/http's Server retries on these as well.
+func isTemporaryAcceptError(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) || isTimeout(err)
+}
+
+const maxAcceptDelay = time.Second
+
 func (a *TunnelAgent) acceptLoop(ln net.Listener) {
+	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			a.mu.Lock()
 			closed := a.closed
 			a.mu.Unlock()
+			if !closed && isTemporaryAcceptError(err) {
+				if delay == 0 {
+					delay = 5 * time.Millisecond
+				} else {
+					delay = min(2*delay, maxAcceptDelay)
+				}
+				log.Printf("[TunnelAgent:%s] accept error: %v; retrying in %v", a.clientID, err, delay)
+				time.Sleep(delay)
+				continue
+			}
 			if !closed && a.onError != nil {
 				a.onError(err)
 			}
 			a.Close()
 			return
 		}
+		delay = 0
 
 		if !a.ipAllowed(conn) {
 			_ = conn.Close()

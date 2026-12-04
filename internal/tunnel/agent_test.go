@@ -11,8 +11,10 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -193,6 +195,47 @@ func TestAgentHandoffRaceLosesNoSocket(t *testing.T) {
 		defer mu.Unlock()
 		return len(held)+a.Stats()["idleSockets"].(int) == n
 	})
+}
+
+// flakyListener fails its first Accept calls with err, then accepts normally.
+type flakyListener struct {
+	net.Listener
+	mu    sync.Mutex
+	fails int
+	err   error
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.fails > 0 {
+		l.fails--
+		l.mu.Unlock()
+		return nil, l.err
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+func TestAgentSurvivesTemporaryAcceptErrors(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &flakyListener{Listener: inner, fails: 3, err: &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}}
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2})
+	a.listener = ln
+	go a.acceptLoop(ln)
+	defer a.Close()
+
+	c, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	waitFor(t, "socket after temporary accept errors", func() bool { return a.ConnectedSockets() == 1 })
+	if a.Closed() {
+		t.Fatal("agent closed on a temporary accept error")
+	}
 }
 
 func TestAgentAcquireSkipsDeadSocket(t *testing.T) {
