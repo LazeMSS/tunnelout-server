@@ -1,8 +1,11 @@
 # tunnelout-server
 
-tunnelOut server, written in Go. It replaces the earlier node.js version and is a drop-in replacement: same
-`TO_*` environment variables, same CLI flags, same clients file, same API and dashboard, and the same
-`server: tunnelout-server/0.6` header that existing clients check.
+tunnelOut exposes web servers running on clients' machines to the internet through subdomains of your own
+server, with per-client keys, reserved hostnames, basic auth and a dashboard.
+
+This is the tunnelOut server, written in Go. It replaces the earlier node.js version and is a drop-in
+replacement: same `TO_*` environment variables, same CLI flags, same clients file, same API and dashboard,
+and the same `server: tunnelout-server/0.6` header that existing clients check.
 
 ## Build
 
@@ -22,8 +25,11 @@ clients files can be read and then starts the binary. `tunneloutserver.service` 
 `startserver.sh`. Adjust the path and user in it.
 
 Upgrading from the node.js version: build the binary, put it in place, and restart the service. The `.env`
-and the clients file are used as they are. The node.js version is kept on the `legacy-node` branch and the
-`v0.6-node` tag.
+and the clients file are used as they are.
+
+If the server runs from a git clone of the old node.js repository, its `origin` now points to this
+repository, whose history is unrelated to the old one. Make a fresh clone of this repository instead of
+running `git pull` in the old clone.
 
 ## Dashboard
 
@@ -58,3 +64,14 @@ flags (`./tunnelout-server -h`). Real environment variables win over `.env.local
 ```sh
 go test ./...
 ```
+
+## Background
+
+tunnelOut started in 2020 as a fork of [localtunnel's server](https://github.com/localtunnel/server) by
+Roman Shtylman, by way of other forks of it. Over the years it grew client keys and reserved hostnames,
+basic auth, a dashboard, an API and login blocking, until little of the original was left. That node.js
+version is archived at [LazeMSS/tunnelout-server-node](https://github.com/LazeMSS/tunnelout-server-node).
+
+This repository is a rewrite in Go with its own history. It keeps the localtunnel client protocol, and the
+design of the tunnel socket pool comes from localtunnel. Because of that, the original MIT license and
+copyright notice are kept in [LICENSE](LICENSE).
