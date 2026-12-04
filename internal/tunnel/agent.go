@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -44,6 +45,8 @@ type TunnelAgent struct {
 	started          bool
 	closed           bool
 	connectedSockets int
+	pending          int // accepted sockets still in their TLS handshake
+	rejected         int // sockets refused because the limit was reached
 	available        []*trackedConn
 	waiting          []chan connResult
 }
@@ -128,13 +131,29 @@ func (a *TunnelAgent) acceptLoop(ln net.Listener) {
 			a.Close()
 			return
 		}
+
+		// Reject sockets over the limit right away, before spending a TLS handshake on them.
+		// Sockets still in their handshake count against the limit too.
+		a.mu.Lock()
+		full := a.closed || a.connectedSockets+a.pending >= a.maxTCPSockets
+		if full {
+			a.rejected++
+		} else {
+			a.pending++
+		}
+		a.mu.Unlock()
+		if full {
+			_ = conn.Close()
+			continue
+		}
+
 		if tc, ok := conn.(*tls.Conn); ok {
 			// Finish the TLS handshake before the socket counts as connected (like node's
 			// 'secureConnection'); Go would otherwise only do it on first use.
 			go a.handshake(tc)
 			continue
 		}
-		a.handleIncomingConn(conn)
+		a.addSocket(conn)
 	}
 }
 
@@ -145,27 +164,28 @@ func (a *TunnelAgent) handshake(conn *tls.Conn) {
 	defer cancel()
 	if err := conn.HandshakeContext(ctx); err != nil {
 		a.logf("TLS handshake failed from %s: %v", conn.RemoteAddr(), err)
+		a.mu.Lock()
+		a.pending--
+		a.mu.Unlock()
 		_ = conn.Close()
 		return
 	}
-	a.handleIncomingConn(conn)
+	a.addSocket(conn)
 }
 
-func (a *TunnelAgent) handleIncomingConn(raw net.Conn) {
+// addSocket registers a connected (and handshaken) tunnel socket that has a reserved slot.
+func (a *TunnelAgent) addSocket(raw net.Conn) {
 	a.mu.Lock()
-	if a.closed || a.connectedSockets >= a.maxTCPSockets {
+	a.pending--
+	if a.closed {
 		a.mu.Unlock()
-		a.logf("rejecting connection (closed=%v, connected=%d)", a.closed, a.connectedSockets)
 		_ = raw.Close()
 		return
 	}
 
 	wasOffline := a.connectedSockets == 0
 	a.connectedSockets++
-	tc := &trackedConn{
-		Conn:  raw,
-		agent: a,
-	}
+	tc := &trackedConn{Conn: raw, agent: a}
 
 	if len(a.waiting) > 0 {
 		ch := a.waiting[0]
@@ -180,6 +200,7 @@ func (a *TunnelAgent) handleIncomingConn(raw net.Conn) {
 	}
 
 	a.available = append(a.available, tc)
+	tc.startWatch()
 	a.mu.Unlock()
 
 	if wasOffline && a.onOnline != nil {
@@ -188,38 +209,86 @@ func (a *TunnelAgent) handleIncomingConn(raw net.Conn) {
 	a.logf("new tunnel socket from %s", raw.RemoteAddr())
 }
 
-// Acquire returns an available tunnel connection, waiting until one is connected or ctx is cancelled.
+// Acquire returns a healthy tunnel connection, waiting until one is connected or ctx is cancelled.
 func (a *TunnelAgent) Acquire(ctx context.Context) (net.Conn, error) {
+	for {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return nil, ErrClosed
+		}
+
+		if len(a.available) > 0 {
+			tc := a.available[0]
+			a.available = a.available[1:]
+			a.mu.Unlock()
+			if err := tc.stopWatch(); err != nil {
+				// the client closed this socket while it was idle; try the next one
+				a.logf("dropping dead idle socket: %v", err)
+				_ = tc.Close()
+				continue
+			}
+			return tc, nil
+		}
+
+		ch := make(chan connResult, 1)
+		a.waiting = append(a.waiting, ch)
+		a.mu.Unlock()
+
+		select {
+		case res := <-ch:
+			return res.conn, res.err
+		case <-ctx.Done():
+			a.mu.Lock()
+			for i, w := range a.waiting {
+				if w == ch {
+					a.waiting = append(a.waiting[:i], a.waiting[i+1:]...)
+					break
+				}
+			}
+			a.mu.Unlock()
+			// a socket may have been handed over just before we removed ourselves
+			select {
+			case res := <-ch:
+				if res.conn != nil {
+					a.returnIdle(res.conn.(*trackedConn))
+				}
+			default:
+			}
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// returnIdle puts an unused socket back in the pool.
+func (a *TunnelAgent) returnIdle(tc *trackedConn) {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return nil, ErrClosed
+		_ = tc.Close()
+		return
 	}
-
-	if len(a.available) > 0 {
-		tc := a.available[0]
-		a.available = a.available[1:]
-		a.mu.Unlock()
-		return tc, nil
-	}
-
-	ch := make(chan connResult, 1)
-	a.waiting = append(a.waiting, ch)
+	a.available = append(a.available, tc)
+	tc.startWatch()
 	a.mu.Unlock()
+}
 
-	select {
-	case res := <-ch:
-		return res.conn, res.err
-	case <-ctx.Done():
-		a.mu.Lock()
-		for i, w := range a.waiting {
-			if w == ch {
-				a.waiting = append(a.waiting[:i], a.waiting[i+1:]...)
-				break
-			}
+// idleSocketDied is called by the watcher when an idle socket was closed by the client
+// (or sent unexpected data). It drops the socket so the client can open a new one.
+func (a *TunnelAgent) idleSocketDied(tc *trackedConn, err error) {
+	a.mu.Lock()
+	found := false
+	for i, c := range a.available {
+		if c == tc {
+			a.available = append(a.available[:i], a.available[i+1:]...)
+			found = true
+			break
 		}
-		a.mu.Unlock()
-		return nil, ctx.Err()
+	}
+	a.mu.Unlock()
+	if found {
+		a.logf("idle socket closed by client: %v", err)
+		_ = tc.Close()
 	}
 }
 
@@ -277,6 +346,8 @@ func (a *TunnelAgent) Stats() map[string]any {
 	defer a.mu.Unlock()
 	return map[string]any{
 		"connectedSockets": a.connectedSockets,
+		"idleSockets":      len(a.available),
+		"rejectedSockets":  a.rejected,
 	}
 }
 
@@ -308,6 +379,50 @@ type trackedConn struct {
 	net.Conn
 	agent     *TunnelAgent
 	closeOnce sync.Once
+	watch     chan error // result of the idle watcher; nil when not watched
+}
+
+var errUnexpectedData = errors.New("unexpected data from client on idle socket")
+
+// startWatch reads from an idle socket in the background, so a socket the client closes
+// while idle is noticed (node did this implicitly). Must be called with agent.mu held.
+func (c *trackedConn) startWatch() {
+	ch := make(chan error, 1)
+	c.watch = ch
+	go func() {
+		var b [1]byte
+		n, err := c.Conn.Read(b[:])
+		if n > 0 {
+			err = errUnexpectedData
+		}
+		ch <- err
+		if !isTimeout(err) {
+			c.agent.idleSocketDied(c, err)
+		}
+	}()
+}
+
+// stopWatch interrupts the idle watcher. It returns nil if the socket is still healthy.
+func (c *trackedConn) stopWatch() error {
+	if c.watch == nil {
+		return nil
+	}
+	_ = c.Conn.SetReadDeadline(time.Unix(1, 0))
+	err := <-c.watch
+	c.watch = nil
+	_ = c.Conn.SetReadDeadline(time.Time{})
+	if isTimeout(err) {
+		return nil
+	}
+	if err == nil {
+		err = errUnexpectedData
+	}
+	return err
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
 }
 
 func (c *trackedConn) Close() error {

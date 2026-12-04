@@ -275,6 +275,28 @@ func TestTunnelProxying(t *testing.T) {
 	})
 }
 
+// Devices behind some tunnels close idle connections quickly. The tunnel client then closes
+// its tunnel socket too, and the server must not hand such a dead socket to a request.
+func TestTunnelBackendClosesIdleConnections(t *testing.T) {
+	e := newTestEnv(t, nil)
+	be := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	be.Config.ReadHeaderTimeout = 150 * time.Millisecond
+	be.Config.IdleTimeout = 150 * time.Millisecond
+	be.Start()
+	t.Cleanup(be.Close)
+
+	e.openTunnel("/?new", map[string]string{"X-Client-Key": testKey}, backendAddr(be), 4)
+	for i := 0; i < 8; i++ {
+		time.Sleep(400 * time.Millisecond) // let every idle socket die and get replaced
+		resp := e.do("GET", "myhost1."+testDomain, "/", nil, nil)
+		if body := readBody(t, resp); resp.StatusCode != 200 || body != "ok" {
+			t.Fatalf("request %d: %d %q", i, resp.StatusCode, body)
+		}
+	}
+}
+
 func TestTunnelBasicAuth(t *testing.T) {
 	e := newTestEnv(t, func(c *config.Config) { c.PublicServer = true })
 	be := newBackend(t)
