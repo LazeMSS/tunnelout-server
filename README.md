@@ -51,6 +51,9 @@ flags (`./tunnelout-server -h`). Real environment variables win over `.env.local
   could join its socket pool and receive its requests. Sockets from another IP than the one that opened the
   tunnel are logged (`log`, the default: "socket from unexpected IP"), rejected (`true`) or ignored
   (`false`). Run with `log` first and check the log before you switch to `true`.
+- **Freed tunnel ports are not reused at once**: a tunnel's port stays out of use for 5 minutes after the
+  tunnel is removed, so a client that still dials its old port cannot join another client's tunnel. This
+  only covers ports freed while the server runs, not across a restart.
 - **Failed logins are limited**: after 5 wrong admin, tunnel or tunnel dashboard logins or API keys, the IP
   gets `429` for 5 minutes. Node only limited wrong client keys.
 - **The request log hides secrets**: `Cookie`, `Authorization` and key headers show as `[redacted]` in the

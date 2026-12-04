@@ -34,7 +34,8 @@ type ClientInfo struct {
 
 // ClientManager manages active tunnel clients.
 type ClientManager struct {
-	opts ManagerOptions
+	opts  ManagerOptions
+	ports *portQuarantine
 
 	mu      sync.RWMutex
 	clients map[string]*Client
@@ -47,6 +48,7 @@ func NewClientManager(opts ManagerOptions) (*ClientManager, error) {
 	}
 	return &ClientManager{
 		opts:    opts,
+		ports:   newPortQuarantine(portHold),
 		clients: make(map[string]*Client),
 	}, nil
 }
@@ -75,6 +77,7 @@ func (m *ClientManager) NewClient(id, authUser, authPass, ipAddr, agentName stri
 		ListenHost:    m.opts.ListenHost,
 		AllowedIP:     allowedIP,
 		IPCheck:       m.opts.IPCheck,
+		ports:         m.ports,
 		OnOnline: func() {
 			if client != nil {
 				client.MarkOnline()

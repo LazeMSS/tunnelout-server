@@ -42,6 +42,8 @@ type AgentOptions struct {
 	// other addresses are handled. An invalid (zero) AllowedIP disables the check.
 	AllowedIP netip.Addr
 	IPCheck   IPCheck
+	// ports keeps recently freed tunnel ports out of use; nil means no quarantine.
+	ports     portFilter
 	OnOnline  func()
 	OnOffline func()
 	OnError   func(error)
@@ -57,6 +59,7 @@ type TunnelAgent struct {
 	listenHost    string
 	allowedIP     netip.Addr
 	ipCheck       IPCheck
+	ports         portFilter
 
 	onOnline  func()
 	onOffline func()
@@ -95,6 +98,7 @@ func NewTunnelAgent(opts AgentOptions) *TunnelAgent {
 		listenHost:    opts.ListenHost,
 		allowedIP:     opts.AllowedIP.Unmap(),
 		ipCheck:       opts.IPCheck,
+		ports:         opts.ports,
 		onOnline:      opts.OnOnline,
 		onOffline:     opts.OnOffline,
 		onError:       opts.OnError,
@@ -117,24 +121,47 @@ func (a *TunnelAgent) Listen() (int, error) {
 	a.started = true
 	a.mu.Unlock()
 
-	var ln net.Listener
-	var err error
-	if a.secure {
-		if a.tlsConfig == nil {
-			a.mu.Lock()
-			a.started = false
-			a.mu.Unlock()
-			return 0, errors.New("secure agent requires a TLS config")
-		}
-		ln, err = tls.Listen("tcp", net.JoinHostPort(a.listenHost, "0"), a.tlsConfig)
-	} else {
-		ln, err = net.Listen("tcp", net.JoinHostPort(a.listenHost, "0"))
+	if a.secure && a.tlsConfig == nil {
+		a.mu.Lock()
+		a.started = false
+		a.mu.Unlock()
+		return 0, errors.New("secure agent requires a TLS config")
 	}
-	if err != nil {
-		return 0, err
+	listen := func() (net.Listener, error) {
+		if a.secure {
+			return tls.Listen("tcp", net.JoinHostPort(a.listenHost, "0"), a.tlsConfig)
+		}
+		return net.Listen("tcp", net.JoinHostPort(a.listenHost, "0"))
 	}
 
-	port := ln.Addr().(*net.TCPAddr).Port
+	// Skip ports that another tunnel freed recently. The skipped listeners stay open until a
+	// port is found, so the OS does not hand out the same port again.
+	var skipped []net.Listener
+	defer func() {
+		for _, l := range skipped {
+			_ = l.Close()
+		}
+	}()
+	var ln net.Listener
+	var port int
+	for try := 1; ; try++ {
+		var err error
+		ln, err = listen()
+		if err != nil {
+			return 0, err
+		}
+		port = ln.Addr().(*net.TCPAddr).Port
+		if a.ports == nil || !a.ports.held(port) {
+			break
+		}
+		if try >= maxPortTries {
+			log.Printf("[TunnelAgent:%s] port %d was freed recently, but no other port was found after %d tries - using it", a.clientID, port, try)
+			break
+		}
+		a.logf("port %d was freed recently - trying another", port)
+		skipped = append(skipped, ln)
+	}
+
 	a.mu.Lock()
 	a.listener = ln
 	a.port = port
@@ -411,6 +438,7 @@ func (a *TunnelAgent) Close() {
 	}
 	a.closed = true
 	ln := a.listener
+	port := a.port
 	conns := make([]*trackedConn, 0, len(a.all))
 	for c := range a.all {
 		conns = append(conns, c)
@@ -422,6 +450,9 @@ func (a *TunnelAgent) Close() {
 
 	if ln != nil {
 		_ = ln.Close()
+		if a.ports != nil {
+			a.ports.release(port)
+		}
 	}
 	// outside mu: Close calls releaseTracked, which takes it
 	for _, c := range conns {
