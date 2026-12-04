@@ -161,7 +161,7 @@ func Parse(args []string) (*Config, error) {
 	debugEnv := strings.Contains(os.Getenv("DEBUG"), "tunnelout") || strings.Contains(os.Getenv("DEBUG"), "lt:")
 
 	cfg := &Config{}
-	fs := flag.NewFlagSet("tunnelout-go", flag.ContinueOnError)
+	fs := flag.NewFlagSet("tunnelout-server", flag.ContinueOnError)
 
 	var showVersion bool
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")

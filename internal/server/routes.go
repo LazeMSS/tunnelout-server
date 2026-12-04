@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/LazeMSS/tunnelout-go/internal/tunnel"
+	"github.com/LazeMSS/tunnelout-server/internal/tunnel"
 )
 
 type tunnelClient = *tunnel.Client

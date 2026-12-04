@@ -1,4 +1,4 @@
-module github.com/LazeMSS/tunnelout-go
+module github.com/LazeMSS/tunnelout-server
 
 go 1.27.4
 

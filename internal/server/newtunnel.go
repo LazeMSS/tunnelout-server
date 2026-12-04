@@ -7,9 +7,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/LazeMSS/tunnelout-go/internal/config"
-	"github.com/LazeMSS/tunnelout-go/internal/hri"
-	"github.com/LazeMSS/tunnelout-go/internal/tunnel"
+	"github.com/LazeMSS/tunnelout-server/internal/config"
+	"github.com/LazeMSS/tunnelout-server/internal/hri"
+	"github.com/LazeMSS/tunnelout-server/internal/tunnel"
 )
 
 var subdomainRe = regexp.MustCompile(`^(?:[a-z0-9][a-z0-9-]{4,63}[a-z0-9]|[a-z0-9]{4,63})$`)

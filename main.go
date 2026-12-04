@@ -1,4 +1,4 @@
-// Command tunnelout-go is the tunnelOut server: it exposes clients' local web servers
+// Command tunnelout-server is the tunnelOut server: it exposes clients' local web servers
 // through subdomains of this server.
 package main
 
@@ -15,8 +15,8 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/LazeMSS/tunnelout-go/internal/config"
-	"github.com/LazeMSS/tunnelout-go/internal/server"
+	"github.com/LazeMSS/tunnelout-server/internal/config"
+	"github.com/LazeMSS/tunnelout-server/internal/server"
 )
 
 // The dashboard is built into the binary. A "dashboard" folder in the working directory

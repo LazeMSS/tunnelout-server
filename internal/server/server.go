@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/LazeMSS/tunnelout-go/internal/config"
-	"github.com/LazeMSS/tunnelout-go/internal/tunnel"
+	"github.com/LazeMSS/tunnelout-server/internal/config"
+	"github.com/LazeMSS/tunnelout-server/internal/tunnel"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -137,7 +137,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		errCh <- err
 	}()
-	log.Printf("tunnelout-go %s listening on %s (%s)", config.Version, srv.Addr, s.schema())
+	log.Printf("tunnelout-server %s listening on %s (%s)", config.Version, srv.Addr, s.schema())
 
 	select {
 	case err := <-errCh:

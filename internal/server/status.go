@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/LazeMSS/tunnelout-go/internal/config"
+	"github.com/LazeMSS/tunnelout-server/internal/config"
 )
 
 type statusClient struct {
@@ -120,7 +120,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []string
 			"version":     config.Version,
 			"description": "expose localhost to the world",
 			"license":     "MIT",
-			"repository":  map[string]string{"type": "git", "url": "git@github.com:LazeMSS/tunnelout-go.git"},
+			"repository":  map[string]string{"type": "git", "url": "git@github.com:LazeMSS/tunnelout-server.git"},
 		},
 	})
 }

@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LazeMSS/tunnelout-go/internal/config"
+	"github.com/LazeMSS/tunnelout-server/internal/config"
 )
 
 const (

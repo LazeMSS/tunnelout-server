@@ -1,15 +1,15 @@
-# tunnelout-go
+# tunnelout-server
 
-Go port of [tunnelout-server](https://github.com/LazeMSS/tunnelout-server). It is a drop-in replacement: same
+tunnelOut server, written in Go. It replaces the earlier node.js version and is a drop-in replacement: same
 `TO_*` environment variables, same CLI flags, same clients file, same API and dashboard, and the same
 `server: tunnelout-server/0.6` header that existing clients check.
 
 ## Build
 
 ```sh
-go build -o tunnelout-go .
+go build -o tunnelout-server .
 # cross compile for the server
-GOOS=linux GOARCH=amd64 go build -o tunnelout-go .
+GOOS=linux GOARCH=amd64 go build -o tunnelout-server .
 ```
 
 The result is a single static binary with no runtime dependencies.
@@ -24,7 +24,7 @@ The startup log says which one is used.
 ## Configuration
 
 Like the node server: `.env` / `.env.local` in the working directory, `TO_*` environment variables, or CLI
-flags (`./tunnelout-go -h`). Real environment variables win over `.env.local`, which wins over `.env`.
+flags (`./tunnelout-server -h`). Real environment variables win over `.env.local`, which wins over `.env`.
 `--debug` (or `DEBUG=tunnelout*`) turns on verbose logging.
 
 ## Differences from the node server

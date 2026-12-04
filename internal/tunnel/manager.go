@@ -6,7 +6,7 @@ import (
 	"log"
 	"sync"
 
-	"github.com/LazeMSS/tunnelout-go/internal/hri"
+	"github.com/LazeMSS/tunnelout-server/internal/hri"
 )
 
 // ManagerOptions configures a ClientManager.
