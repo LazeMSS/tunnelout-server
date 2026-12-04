@@ -24,6 +24,7 @@
 		clientsEnabled: null, // null: not known yet
 		editFields: { hostname: { type: 'text', name: 'Hostname', required: true } },
 		sort: { key: 'status', dir: 1 },
+		showOffline: (() => { try { return localStorage.getItem('tunnelout-offline') === '1'; } catch (e) { return false; } })(),
 		editorData: {},
 		errorFromRefresh: false,
 	};
@@ -492,16 +493,27 @@
 
 		if (query) rows = rows.filter((r) => [r.name, r.ip, r.agent].some((v) => String(v || '').toLowerCase().includes(query)));
 		sortRows(rows, tunnelColumns);
+		// Offline clients are folded into one row unless shown, or unless a search is running.
+		const hidden = query || state.showOffline ? 0 : offline;
+		if (hidden) rows = rows.filter((r) => r.online);
 
 		const table = $('#tunnelTable');
 		$('thead', table).replaceChildren(sortHeader(tunnelColumns, renderTunnels));
-		const tbody = $('tbody', table);
+		const out = rows.map((r) => tunnelRow(r, query));
 		if (!rows.length) {
 			const msg = query ? `No tunnels match “${query}”.` : 'No tunnels are connected.';
-			tbody.replaceChildren(el('tr', null, el('td', { colspan: tunnelColumns.length + 1, class: 'empty', text: msg })));
-			return;
+			out.push(el('tr', null, el('td', { colspan: tunnelColumns.length + 1, class: 'empty', text: msg })));
 		}
-		tbody.replaceChildren(...rows.map((r) => tunnelRow(r, query)));
+		if (offline && !query) {
+			const label = state.showOffline ? 'Hide offline clients' : `Show ${offline} offline client${offline === 1 ? '' : 's'}`;
+			out.push(el('tr', { class: 'fold' }, el('td', { colspan: tunnelColumns.length + 1 },
+				el('button', { type: 'button', class: 'link-btn', 'aria-expanded': String(state.showOffline), on: { click: () => {
+					state.showOffline = !state.showOffline;
+					try { localStorage.setItem('tunnelout-offline', state.showOffline ? '1' : '0'); } catch (e) { /* storage blocked */ }
+					renderTunnels();
+				} } }, icon('chevron'), label))));
+		}
+		$('tbody', table).replaceChildren(...out);
 	}
 
 	function tunnelRow(r, query) {
@@ -697,10 +709,13 @@
 		state.editorData = data;
 
 		$('thead', table).replaceChildren(el('tr', null,
-			el('th', { title: 'Online' }), fields.map(([, f]) => el('th', { text: f.name || '' })), el('th')));
-		const rows = Object.entries(data).map(([key, entry]) => {
+			el('th', { class: 'dot-col', title: 'Online' }), fields.map(([, f]) => el('th', { text: f.name || '' })), el('th')));
+		// online first, then by name
+		const byName = (e) => String(e.hostname || '');
+		const entries = Object.entries(data).sort(([, a], [, b]) => (!!b.online - !!a.online) || byName(a).localeCompare(byName(b)));
+		const rows = entries.map(([key, entry]) => {
 			const tr = el('tr', { class: 'clickable', title: 'Edit client', on: { click: () => showEditorForm(entry, key) } },
-				el('td', null, el('span', { class: 'dot' + (entry.online ? ' on' : ''), title: entry.online ? 'Online' : 'Offline' })),
+				el('td', { class: 'dot-col' }, el('span', { class: 'dot' + (entry.online ? ' on' : ''), title: entry.online ? 'Online' : 'Offline' })),
 				fields.map(([k]) => el('td', { class: k === 'hostname' ? 'name' : '', text: entry[k] === undefined ? '—' : String(entry[k]) })),
 				el('td', { class: 'actions' }, iconButton('trash', 'Delete client', (e) => { e.stopPropagation(); deleteClient(entry.hostname); }, 'danger')));
 			tr.dataset.search = Object.values(entry).join(' ').toLowerCase();
