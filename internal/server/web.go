@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/LazeMSS/tunnelout-server/internal/tunnel"
 )
 
 var gfxPathRe = regexp.MustCompile(`^` + dashPath + `/gfx/([\w-]+)\.png$`)
@@ -145,6 +147,7 @@ func basicAuthMatches(header, user, pass string) bool {
 }
 
 // apiKeyCheck validates the x-api-key header or an "Authorization: Bearer <key>" header.
+// A wrong key counts as a failed login.
 func (s *Server) apiKeyCheck(r *http.Request) bool {
 	key := s.cfg.APIKey
 	if key == "" || key == "false" {
@@ -152,42 +155,68 @@ func (s *Server) apiKeyCheck(r *http.Request) bool {
 	}
 	chk := r.Header.Get("X-Api-Key")
 	if chk == "" {
-		chk = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			chk = bearer
+		}
 	}
-	if chk != "" && constEq(chk, key) {
+	if chk == "" {
+		return false
+	}
+	ip := tunnel.RemoteIP(r)
+	if s.authAttempts.blocked(ip) {
+		return false
+	}
+	if constEq(chk, key) {
 		s.debugf("apiKeyCheck: API auth: APPROVED")
 		return true
 	}
+	s.authAttempts.fail(ip)
 	return false
+}
+
+// tooManyLogins answers a request from an IP that is blocked after too many failed logins.
+func (s *Server) tooManyLogins(w http.ResponseWriter, r *http.Request) {
+	s.debugf("Login blocked for %s: too many failed attempts", tunnel.RemoteIP(r))
+	w.Header().Set("Retry-After", strconv.Itoa(int(loginBlockTime.Seconds())))
+	errorJSON(w, http.StatusTooManyRequests, "Too many failed logins. Please wait.")
+}
+
+// adminCredsOK reports whether the request carries the admin login. It does not count failures.
+func (s *Server) adminCredsOK(r *http.Request) bool {
+	if s.cfg.DashboardUser == "" || s.cfg.DashboardPass == "" {
+		return false
+	}
+	return basicAuthMatches(r.Header.Get("Authorization"), s.cfg.DashboardUser, s.cfg.DashboardPass)
 }
 
 func setAuthTypeCookie(w http.ResponseWriter, value string) {
 	http.SetCookie(w, &http.Cookie{Name: "authType", Value: value, Path: "/", SameSite: http.SameSiteLaxMode})
 }
 
-// adminAuthCheck validates the admin dashboard login. When prompt is set and the check fails,
-// a response (401 login prompt or 404) has been written.
-func (s *Server) adminAuthCheck(w http.ResponseWriter, r *http.Request, prompt bool) bool {
-	header := r.Header.Get("Authorization")
-	if header == "" {
-		if prompt {
-			s.requestAuth(w, r)
-		}
+// adminAuthCheck validates the admin dashboard login. A wrong login counts as a failed attempt,
+// and an IP with too many is blocked for a while. On failure a response (401 login prompt,
+// 404 or 429) has been written.
+func (s *Server) adminAuthCheck(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Authorization") == "" {
+		s.requestAuth(w, r)
 		return false
 	}
 	if s.cfg.DashboardUser == "" || s.cfg.DashboardPass == "" {
 		s.debugf("adminAuthCheck: no dashboard user/pass configured")
-		if prompt {
-			s.errorPage(w, r, http.StatusNotFound)
-		}
+		s.errorPage(w, r, http.StatusNotFound)
 		return false
 	}
-	if !basicAuthMatches(header, s.cfg.DashboardUser, s.cfg.DashboardPass) {
-		if prompt {
-			s.requestAuth(w, r)
-		}
+	ip := tunnel.RemoteIP(r)
+	if s.authAttempts.blocked(ip) {
+		s.tooManyLogins(w, r)
 		return false
 	}
+	if !s.adminCredsOK(r) {
+		s.authAttempts.fail(ip)
+		s.requestAuth(w, r)
+		return false
+	}
+	s.authAttempts.success(ip)
 	setAuthTypeCookie(w, "admin")
 	return true
 }
@@ -195,21 +224,32 @@ func (s *Server) adminAuthCheck(w http.ResponseWriter, r *http.Request, prompt b
 // clientAuth validates the login for a tunnel's dashboard (admin is always allowed).
 // On failure a response has been written.
 func (s *Server) clientAuth(w http.ResponseWriter, r *http.Request, c tunnelClient) bool {
-	if r.Header.Get("Authorization") == "" {
+	header := r.Header.Get("Authorization")
+	if header == "" {
 		s.requestAuth(w, r)
 		return false
 	}
-	if s.adminAuthCheck(w, r, false) {
+	ip := tunnel.RemoteIP(r)
+	if s.authAttempts.blocked(ip) {
+		s.tooManyLogins(w, r)
+		return false
+	}
+	if s.adminCredsOK(r) {
+		s.authAttempts.success(ip)
+		setAuthTypeCookie(w, "admin")
 		return true
 	}
 	if !c.HasAuth() {
 		s.errorPage(w, r, http.StatusNotFound)
 		return false
 	}
-	if !basicAuthMatches(r.Header.Get("Authorization"), c.AuthUser, c.AuthPass) {
+	if !basicAuthMatches(header, c.AuthUser, c.AuthPass) {
+		s.authAttempts.fail(ip)
 		s.requestAuth(w, r)
 		return false
 	}
+	// No success() here: the tunnel login is shared with visitors, and resetting the count on
+	// it would let anyone who knows it keep guessing the admin password.
 	setAuthTypeCookie(w, "client")
 	return true
 }

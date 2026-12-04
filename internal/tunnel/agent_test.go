@@ -10,7 +10,9 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -106,6 +108,91 @@ func TestAgentIdleSocketsOverTLS(t *testing.T) {
 	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "pong" {
 		t.Fatalf("server read %q %v", buf, err)
 	}
+}
+
+func TestAgentIPCheck(t *testing.T) {
+	cases := []struct {
+		name     string
+		allowed  string
+		check    IPCheck
+		accepted bool
+	}{
+		{"enforce rejects another ip", "10.9.9.9", IPCheckEnforce, false},
+		{"enforce accepts the tunnel's ip", "127.0.0.1", IPCheckEnforce, true},
+		{"enforce accepts the tunnel's ip mapped to ipv6", "::ffff:127.0.0.1", IPCheckEnforce, true},
+		{"log accepts another ip", "10.9.9.9", IPCheckLog, true},
+		{"off accepts another ip", "10.9.9.9", IPCheckOff, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2,
+				AllowedIP: netip.MustParseAddr(tc.allowed), IPCheck: tc.check})
+			port, err := a.Listen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			c, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if tc.accepted {
+				waitFor(t, "socket to be accepted", func() bool { return a.ConnectedSockets() == 1 })
+				return
+			}
+			waitFor(t, "socket to be rejected", func() bool { return a.Stats()["rejectedSockets"] == 1 })
+			c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+				t.Fatalf("rejected socket was not closed: %v", err)
+			}
+			if a.ConnectedSockets() != 0 {
+				t.Fatal("rejected socket was counted")
+			}
+		})
+	}
+}
+
+// A socket handed to a waiting Acquire whose context ends at the same moment must end up
+// either with that caller or back in the idle pool, never in limbo (counted but unusable).
+func TestAgentHandoffRaceLosesNoSocket(t *testing.T) {
+	const n = 400
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: n})
+	port, err := a.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	var (
+		mu   sync.Mutex
+		held []net.Conn
+		wg   sync.WaitGroup
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(50+i%7*40)*time.Microsecond)
+			defer cancel()
+			if c, err := a.Acquire(ctx); err == nil {
+				mu.Lock()
+				held = append(held, c)
+				mu.Unlock()
+			}
+		}(i)
+		c, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	wg.Wait()
+	waitFor(t, "every socket to be held or idle", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(held)+a.Stats()["idleSockets"].(int) == n
+	})
 }
 
 func TestAgentAcquireSkipsDeadSocket(t *testing.T) {

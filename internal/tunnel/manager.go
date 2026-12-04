@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"log"
+	"net/netip"
 	"sync"
 
 	"github.com/LazeMSS/tunnelout-server/internal/hri"
@@ -16,6 +17,8 @@ type ManagerOptions struct {
 	// TLSConfig is used for the tunnel listeners when Secure is set.
 	TLSConfig *tls.Config
 	Debug     bool
+	// IPCheck is applied to tunnel sockets from another address than the one that opened the tunnel.
+	IPCheck IPCheck
 }
 
 // ClientInfo is returned when a new tunnel is created.
@@ -60,12 +63,15 @@ func (m *ClientManager) NewClient(id, authUser, authPass, ipAddr, agentName stri
 	}
 
 	var client *Client
+	allowedIP, _ := netip.ParseAddr(ipAddr) // invalid -> check disabled for this tunnel
 	agent := NewTunnelAgent(AgentOptions{
 		ClientID:      id,
 		MaxTCPSockets: m.opts.MaxSockets,
 		Secure:        m.opts.Secure,
 		TLSConfig:     m.opts.TLSConfig,
 		Debug:         m.opts.Debug,
+		AllowedIP:     allowedIP,
+		IPCheck:       m.opts.IPCheck,
 		OnOnline: func() {
 			if client != nil {
 				client.MarkOnline()

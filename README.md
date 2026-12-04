@@ -46,6 +46,15 @@ flags (`./tunnelout-server -h`). Real environment variables win over `.env.local
 
 ## Differences from the node server
 
+- **Tunnel socket IP check** (`TO_TUNNEL_IP_CHECK` / `--tunnel-ip-check`): the tunnel ports are open to
+  everyone, and the localtunnel protocol has no socket authentication, so anyone who finds a tunnel's port
+  could join its socket pool and receive its requests. Sockets from another IP than the one that opened the
+  tunnel are logged (`log`, the default: "socket from unexpected IP"), rejected (`true`) or ignored
+  (`false`). Run with `log` first and check the log before you switch to `true`.
+- **Failed logins are limited**: after 5 wrong admin, tunnel or tunnel dashboard logins or API keys, the IP
+  gets `429` for 5 minutes. Node only limited wrong client keys.
+- **The request log hides secrets**: `Cookie`, `Authorization` and key headers show as `[redacted]` in the
+  tunnel dashboard and `/api/tunnels`, because the tunnel login is shared with its visitors.
 - **Client IP**: tunnels always get the real client IP as the last `X-Forwarded-For` entry and in
   `X-Real-IP`, both for normal requests and WebSocket upgrades.
 - **Tunnel basic auth also covers WebSocket upgrades**. Node let upgrades through without auth.

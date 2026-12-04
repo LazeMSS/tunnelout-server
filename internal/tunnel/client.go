@@ -266,14 +266,31 @@ func (c *Client) finishRequest(ctx context.Context, status int) {
 	}
 }
 
-// flattenHeaders returns the request headers as lowercase name -> value, the way node exposes them.
+// redactedHeaders are kept out of the request log. The log is shown in the tunnel's dashboard
+// and API, which anyone with the tunnel's basic auth login can open, and that login is shared
+// with the tunnel's visitors: their session cookies and credentials must not be visible there.
+var redactedHeaders = map[string]bool{
+	"authorization":       true,
+	"proxy-authorization": true,
+	"cookie":              true,
+	"x-api-key":           true,
+	"x-client-key":        true,
+}
+
+// flattenHeaders returns the request headers as lowercase name -> value, the way node exposes
+// them, with the values of sensitive headers replaced.
 func flattenHeaders(r *http.Request) map[string]string {
 	out := make(map[string]string, len(r.Header)+1)
 	if r.Host != "" {
 		out["host"] = r.Host
 	}
 	for k, v := range r.Header {
-		out[strings.ToLower(k)] = strings.Join(v, ", ")
+		lk := strings.ToLower(k)
+		if redactedHeaders[lk] {
+			out[lk] = "[redacted]"
+			continue
+		}
+		out[lk] = strings.Join(v, ", ")
 	}
 	return out
 }

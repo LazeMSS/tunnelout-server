@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -15,6 +16,18 @@ const DefaultMaxSockets = 10
 
 var ErrClosed = errors.New("closed")
 
+// IPCheck says what to do with a tunnel socket that connects from another IP address than
+// the one that opened the tunnel. The tunnel ports are open to everyone, and the localtunnel
+// protocol has no socket authentication, so without the check anyone who finds the port can
+// join the pool and receive (and answer) the tunnel's requests.
+type IPCheck int
+
+const (
+	IPCheckLog     IPCheck = iota // accept the socket, but log it
+	IPCheckEnforce                // reject the socket
+	IPCheckOff                    // accept it silently
+)
+
 // AgentOptions configures a TunnelAgent.
 type AgentOptions struct {
 	ClientID      string
@@ -22,9 +35,13 @@ type AgentOptions struct {
 	Secure        bool
 	TLSConfig     *tls.Config
 	Debug         bool
-	OnOnline      func()
-	OnOffline     func()
-	OnError       func(error)
+	// AllowedIP is the address that opened the tunnel; IPCheck decides how sockets from
+	// other addresses are handled. An invalid (zero) AllowedIP disables the check.
+	AllowedIP netip.Addr
+	IPCheck   IPCheck
+	OnOnline  func()
+	OnOffline func()
+	OnError   func(error)
 }
 
 // TunnelAgent manages a TCP/TLS listener and a pool of tunnel sockets from a single client.
@@ -34,6 +51,8 @@ type TunnelAgent struct {
 	secure        bool
 	tlsConfig     *tls.Config
 	debug         bool
+	allowedIP     netip.Addr
+	ipCheck       IPCheck
 
 	onOnline  func()
 	onOffline func()
@@ -68,6 +87,8 @@ func NewTunnelAgent(opts AgentOptions) *TunnelAgent {
 		secure:        opts.Secure,
 		tlsConfig:     opts.TLSConfig,
 		debug:         opts.Debug,
+		allowedIP:     opts.AllowedIP.Unmap(),
+		ipCheck:       opts.IPCheck,
 		onOnline:      opts.OnOnline,
 		onOffline:     opts.OnOffline,
 		onError:       opts.OnError,
@@ -132,6 +153,11 @@ func (a *TunnelAgent) acceptLoop(ln net.Listener) {
 			return
 		}
 
+		if !a.ipAllowed(conn) {
+			_ = conn.Close()
+			continue
+		}
+
 		// Reject sockets over the limit right away, before spending a TLS handshake on them.
 		// Sockets still in their handshake count against the limit too.
 		a.mu.Lock()
@@ -155,6 +181,32 @@ func (a *TunnelAgent) acceptLoop(ln net.Listener) {
 		}
 		a.addSocket(conn)
 	}
+}
+
+// ipAllowed applies the IP check to a newly accepted socket. It runs before the TLS
+// handshake, so a rejected socket costs nothing.
+func (a *TunnelAgent) ipAllowed(conn net.Conn) bool {
+	if a.ipCheck == IPCheckOff || !a.allowedIP.IsValid() {
+		return true
+	}
+	var from netip.Addr
+	if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		from = ta.AddrPort().Addr().Unmap()
+	}
+	if from == a.allowedIP {
+		return true
+	}
+	if a.ipCheck == IPCheckLog {
+		log.Printf("[TunnelAgent:%s] socket from unexpected IP %s (tunnel opened from %s) - accepted; set TO_TUNNEL_IP_CHECK=true to reject",
+			a.clientID, from, a.allowedIP)
+		return true
+	}
+	a.mu.Lock()
+	a.rejected++
+	a.mu.Unlock()
+	// debug only: port scanners would otherwise fill the log
+	a.logf("rejected socket from unexpected IP %s (tunnel opened from %s)", from, a.allowedIP)
+	return false
 }
 
 const handshakeTimeout = 10 * time.Second
@@ -190,12 +242,16 @@ func (a *TunnelAgent) addSocket(raw net.Conn) {
 	if len(a.waiting) > 0 {
 		ch := a.waiting[0]
 		a.waiting = a.waiting[1:]
+		// Send while holding mu: ch is buffered (cap 1) and was just dequeued, so this never
+		// blocks. A waiter whose context ends removes itself under mu and then checks ch, so it
+		// either finds this socket there or was never dequeued. Sending after Unlock could put
+		// the socket in a channel nobody reads any more, losing its slot for good.
+		ch <- connResult{conn: tc}
 		a.mu.Unlock()
 		if wasOffline && a.onOnline != nil {
 			a.onOnline()
 		}
 		a.logf("handing socket directly to queued request")
-		ch <- connResult{conn: tc}
 		return
 	}
 

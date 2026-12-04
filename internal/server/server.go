@@ -30,21 +30,25 @@ type Server struct {
 	manager   *tunnel.ClientManager
 	tlsConfig *tls.Config
 	clients   *clientStore
-	attempts  *loginAttempts
-	conns     *connTracker
-	startedAt time.Time
-	routes    []route
+	attempts  *loginAttempts // failed client keys on tunnel creation
+	// authAttempts counts failed logins (admin, tunnel and tunnel dashboard basic auth, API key).
+	// It is separate from attempts so a valid client key cannot reset a password guesser's count.
+	authAttempts *loginAttempts
+	conns        *connTracker
+	startedAt    time.Time
+	routes       []route
 }
 
 // New creates a server. dash is the dashboard file system (index.html, main.js, ...).
 func New(cfg *config.Config, dash fs.FS) (*Server, error) {
 	s := &Server{
-		cfg:       cfg,
-		dash:      dash,
-		clients:   newClientStore(cfg.ClientsFile),
-		attempts:  newLoginAttempts(),
-		conns:     newConnTracker(),
-		startedAt: time.Now(),
+		cfg:          cfg,
+		dash:         dash,
+		clients:      newClientStore(cfg.ClientsFile),
+		attempts:     newLoginAttempts(),
+		authAttempts: newLoginAttempts(),
+		conns:        newConnTracker(),
+		startedAt:    time.Now(),
 	}
 
 	if !cfg.Insecure {
@@ -58,11 +62,19 @@ func New(cfg *config.Config, dash fs.FS) (*Server, error) {
 		}
 	}
 
+	ipCheck := tunnel.IPCheckLog
+	switch cfg.TunnelIPCheck {
+	case "true":
+		ipCheck = tunnel.IPCheckEnforce
+	case "false":
+		ipCheck = tunnel.IPCheckOff
+	}
 	manager, err := tunnel.NewClientManager(tunnel.ManagerOptions{
 		MaxSockets: cfg.MaxSockets,
 		Secure:     !cfg.Insecure,
 		TLSConfig:  s.tlsConfig,
 		Debug:      cfg.Debug,
+		IPCheck:    ipCheck,
 	})
 	if err != nil {
 		return nil, err
@@ -93,6 +105,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 	go s.attempts.cleanupLoop(ctx)
+	go s.authAttempts.cleanupLoop(ctx)
 
 	errLog := log.New(discard{}, "", 0)
 	if s.cfg.Debug {
@@ -194,16 +207,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Basic auth needed for this tunnel (also for websocket upgrades)
-	if client.HasAuth() && !basicAuthMatches(r.Header.Get("Authorization"), client.AuthUser, client.AuthPass) {
-		// The 401 page needs its graphics without auth
-		if m := gfxPathRe.FindStringSubmatch(r.URL.Path); m != nil {
-			if s.serveDashFile(w, r, m[1]+".png", http.StatusOK, false) {
-				return
-			}
+	if client.HasAuth() {
+		header := r.Header.Get("Authorization")
+		if header != "" && s.authAttempts.blocked(clientIP) {
+			s.tooManyLogins(w, r)
+			return
 		}
-		s.debugf("Client(%s) request: auth missing! for %s", clientIP, r.URL.RequestURI())
-		s.requestAuth(w, r)
-		return
+		if !basicAuthMatches(header, client.AuthUser, client.AuthPass) {
+			// The 401 page needs its graphics without auth
+			if m := gfxPathRe.FindStringSubmatch(r.URL.Path); m != nil {
+				if s.serveDashFile(w, r, m[1]+".png", http.StatusOK, false) {
+					return
+				}
+			}
+			if header != "" {
+				s.authAttempts.fail(clientIP)
+			}
+			s.debugf("Client(%s) request: auth missing! for %s", clientIP, r.URL.RequestURI())
+			s.requestAuth(w, r)
+			return
+		}
 	}
 
 	s.debugf("Client(%s) request: %s:%s", clientIP, clientID, r.URL.RequestURI())

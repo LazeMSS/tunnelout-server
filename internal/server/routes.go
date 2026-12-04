@@ -108,7 +108,7 @@ func (s *Server) handleClientDashRedirect(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleAdminDash(w http.ResponseWriter, r *http.Request, p []string) {
-	if !s.adminAuthCheck(w, r, true) {
+	if !s.adminAuthCheck(w, r) {
 		return
 	}
 	if p[0] == "" {
@@ -122,7 +122,7 @@ func (s *Server) handleAdminDash(w http.ResponseWriter, r *http.Request, p []str
 
 // apiAuth accepts the API key or the admin login; on failure a response has been written.
 func (s *Server) apiAuth(w http.ResponseWriter, r *http.Request) bool {
-	return s.apiKeyCheck(r) || s.adminAuthCheck(w, r, true)
+	return s.apiKeyCheck(r) || s.adminAuthCheck(w, r)
 }
 
 func (s *Server) handleClientsReload(w http.ResponseWriter, r *http.Request, _ []string) {
@@ -216,7 +216,7 @@ func (s *Server) handleClientsDelete(w http.ResponseWriter, r *http.Request, p [
 /* [STATUS / TUNNEL API] ----------------------------------------------------------------------- */
 
 func (s *Server) handleWhois(w http.ResponseWriter, r *http.Request, p []string) {
-	if !s.adminAuthCheck(w, r, true) {
+	if !s.adminAuthCheck(w, r) {
 		return
 	}
 	addr, err := netip.ParseAddr(p[0])

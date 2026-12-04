@@ -258,6 +258,17 @@ func TestTunnelProxying(t *testing.T) {
 		}
 	})
 
+	t.Run("request log hides cookies and credentials", func(t *testing.T) {
+		readBody(t, e.do("GET", host, "/headers", map[string]string{
+			"Cookie": "session=SECRETCOOKIE", "Authorization": "Bearer SECRETTOKEN"}, nil))
+		resp := e.do("GET", testDomain, "/api/tunnels/myhost1", map[string]string{"X-Api-Key": testAPIKey}, nil)
+		body := readBody(t, resp)
+		if strings.Contains(body, "SECRETCOOKIE") || strings.Contains(body, "SECRETTOKEN") ||
+			!strings.Contains(body, `"cookie":"[redacted]"`) || !strings.Contains(body, `"authorization":"[redacted]"`) {
+			t.Fatalf("status %d body %s", resp.StatusCode, body)
+		}
+	})
+
 	t.Run("tunnel status api", func(t *testing.T) {
 		resp := e.do("GET", testDomain, "/api/tunnels/myhost1", map[string]string{"X-Api-Key": testAPIKey}, nil)
 		body := readBody(t, resp)
@@ -271,6 +282,65 @@ func TestTunnelProxying(t *testing.T) {
 		body := readBody(t, resp)
 		if resp.StatusCode != 200 || !strings.Contains(body, `"myhost1":{"ip_adr":"127.0.0.1"`) || strings.Contains(body, dashPass) || strings.Contains(body, testAPIKey) {
 			t.Fatalf("status %d body %s", resp.StatusCode, body)
+		}
+	})
+}
+
+func TestFailedLoginsAreBlocked(t *testing.T) {
+	admin := func(pass string) map[string]string {
+		return map[string]string{"Authorization": basic(dashUser, pass)}
+	}
+
+	t.Run("admin login", func(t *testing.T) {
+		e := newTestEnv(t, nil)
+		for i := 0; i < maxFailedLogins+1; i++ {
+			if resp := e.do("GET", testDomain, "/api/status", admin("wrong"), nil); resp.StatusCode != 401 {
+				t.Fatalf("attempt %d: status %d", i+1, resp.StatusCode)
+			}
+		}
+		// blocked now, even with the right password
+		resp := e.do("GET", testDomain, "/api/status", admin(dashPass), nil)
+		if readBody(t, resp); resp.StatusCode != 429 {
+			t.Fatalf("status %d after too many failures", resp.StatusCode)
+		}
+	})
+
+	t.Run("api key", func(t *testing.T) {
+		e := newTestEnv(t, nil)
+		for i := 0; i < maxFailedLogins+1; i++ {
+			readBody(t, e.do("GET", testDomain, "/api/clients/", map[string]string{"X-Api-Key": "wrong"}, nil))
+		}
+		resp := e.do("GET", testDomain, "/api/clients/", map[string]string{"X-Api-Key": testAPIKey}, nil)
+		if readBody(t, resp); resp.StatusCode == 200 {
+			t.Fatal("api key still accepted after too many failures")
+		}
+	})
+
+	t.Run("tunnel login", func(t *testing.T) {
+		e := newTestEnv(t, nil)
+		be := newBackend(t)
+		e.openTunnel("/?new", map[string]string{"X-Client-Key": testKey, "X-Authuser": "visitor", "X-Authpass": "tunnelpw"}, backendAddr(be), 1)
+		host := "myhost1." + testDomain
+
+		// The right tunnel login on the tunnel dashboard API is not counted as a failed admin login.
+		for i := 0; i < maxFailedLogins+2; i++ {
+			resp := e.do("GET", testDomain, "/api/tunnels/myhost1", map[string]string{"Authorization": basic("visitor", "tunnelpw")}, nil)
+			if readBody(t, resp); resp.StatusCode != 200 {
+				t.Fatalf("tunnel dashboard login %d: status %d", i+1, resp.StatusCode)
+			}
+		}
+		// A browser's first request without credentials is not a failure.
+		for i := 0; i < maxFailedLogins+2; i++ {
+			if resp := e.do("GET", host, "/headers", nil, nil); resp.StatusCode != 401 {
+				t.Fatalf("no credentials: status %d", resp.StatusCode)
+			}
+		}
+		for i := 0; i < maxFailedLogins+1; i++ {
+			readBody(t, e.do("GET", host, "/headers", map[string]string{"Authorization": basic("visitor", "wrong")}, nil))
+		}
+		resp := e.do("GET", host, "/headers", map[string]string{"Authorization": basic("visitor", "tunnelpw")}, nil)
+		if readBody(t, resp); resp.StatusCode != 429 {
+			t.Fatalf("status %d after too many failures", resp.StatusCode)
 		}
 	})
 }

@@ -38,6 +38,7 @@ type Config struct {
 	ClientsFile          string `json:"clientsFile,omitempty"`
 	MaxClientConnections int    `json:"maxClientConnections"`
 	ClientOverride       bool   `json:"clientOverride"`
+	TunnelIPCheck        string `json:"tunnelIpCheck"` // log, true or false
 	APIKey               string `json:"-"`
 	DashboardUser        string `json:"dashboardUser,omitempty"`
 	DashboardPass        string `json:"-"`
@@ -201,6 +202,8 @@ func Parse(args []string) (*Config, error) {
 	bindStr(&cfg.ClientsFile, "clients-file", "cl", envString("TO_CLIENTS_FILE", ""), "Path to clients JSON file")
 	bindInt(&cfg.MaxClientConnections, "max-client-connections", "mc", maxClientConnsDef, "Max tunnels per client key")
 	bindBool(&cfg.ClientOverride, "client-override", "co", clientOverrideDef, "Allow client to override assigned subdomain")
+	bindStr(&cfg.TunnelIPCheck, "tunnel-ip-check", "", envString("TO_TUNNEL_IP_CHECK", "log"),
+		"Tunnel sockets from another IP than the one that opened the tunnel: log (accept and log), true (reject) or false (accept)")
 	bindStr(&cfg.APIKey, "apikey", "ak", envString("TO_APIKEY", ""), "API key for x-api-key/Authorization header")
 	bindStr(&cfg.DashboardUser, "dashboard-user", "du", envString("TO_DASHBOARD_USER", ""), "Admin dashboard username")
 	bindStr(&cfg.DashboardPass, "dashboard-pass", "dp", envString("TO_DASHBOARD_PASS", ""), "Admin dashboard password")
@@ -244,6 +247,17 @@ func (c *Config) Validate() error {
 		if ip == nil || ip.To4() == nil {
 			return errors.New(`invalid argument: "ipaddress" must be a valid IPv4 or "localhost"`)
 		}
+	}
+
+	switch strings.ToLower(c.TunnelIPCheck) {
+	case "", "log":
+		c.TunnelIPCheck = "log"
+	case "true", "1":
+		c.TunnelIPCheck = "true"
+	case "false", "0":
+		c.TunnelIPCheck = "false"
+	default:
+		return fmt.Errorf(`invalid argument: "tunnel-ip-check" must be log, true or false, not %q`, c.TunnelIPCheck)
 	}
 
 	if (c.DashboardUser == "") != (c.DashboardPass == "") {
