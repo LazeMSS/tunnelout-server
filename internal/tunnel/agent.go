@@ -68,6 +68,7 @@ type TunnelAgent struct {
 	pending          int // accepted sockets still in their TLS handshake
 	rejected         int // sockets refused because the limit was reached
 	available        []*trackedConn
+	all              map[*trackedConn]struct{} // every connected socket, idle or in use
 	waiting          []chan connResult
 }
 
@@ -260,6 +261,10 @@ func (a *TunnelAgent) addSocket(raw net.Conn) {
 	wasOffline := a.connectedSockets == 0
 	a.connectedSockets++
 	tc := &trackedConn{Conn: raw, agent: a}
+	if a.all == nil {
+		a.all = make(map[*trackedConn]struct{})
+	}
+	a.all[tc] = struct{}{}
 
 	if len(a.waiting) > 0 {
 		ch := a.waiting[0]
@@ -373,6 +378,7 @@ func (a *TunnelAgent) idleSocketDied(tc *trackedConn, err error) {
 func (a *TunnelAgent) releaseTracked(tc *trackedConn) {
 	a.mu.Lock()
 	a.connectedSockets--
+	delete(a.all, tc)
 	for i, c := range a.available {
 		if c == tc {
 			a.available = append(a.available[:i], a.available[i+1:]...)
@@ -391,7 +397,8 @@ func (a *TunnelAgent) releaseTracked(tc *trackedConn) {
 	}
 }
 
-// Close shuts down the listener, closes idle sockets, and unblocks waiting callers.
+// Close shuts down the listener, closes every socket (idle or in use, so a disconnected tunnel
+// also ends its running requests and WebSockets), and unblocks waiting callers.
 func (a *TunnelAgent) Close() {
 	a.mu.Lock()
 	if a.closed {
@@ -400,7 +407,10 @@ func (a *TunnelAgent) Close() {
 	}
 	a.closed = true
 	ln := a.listener
-	avail := a.available
+	conns := make([]*trackedConn, 0, len(a.all))
+	for c := range a.all {
+		conns = append(conns, c)
+	}
 	a.available = nil
 	waiters := a.waiting
 	a.waiting = nil
@@ -409,7 +419,8 @@ func (a *TunnelAgent) Close() {
 	if ln != nil {
 		_ = ln.Close()
 	}
-	for _, c := range avail {
+	// outside mu: Close calls releaseTracked, which takes it
+	for _, c := range conns {
 		_ = c.Close()
 	}
 	for _, ch := range waiters {

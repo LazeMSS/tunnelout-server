@@ -238,6 +238,37 @@ func TestAgentSurvivesTemporaryAcceptErrors(t *testing.T) {
 	}
 }
 
+func TestAgentCloseClosesSocketsInUse(t *testing.T) {
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2})
+	port, err := a.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	waitFor(t, "socket", func() bool { return a.ConnectedSockets() == 1 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	inUse, err := a.Acquire(ctx) // like a running request or WebSocket
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = inUse
+
+	a.Close()
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("socket in use was not closed: %v", err)
+	}
+	if a.ConnectedSockets() != 0 {
+		t.Fatalf("%d sockets still counted", a.ConnectedSockets())
+	}
+}
+
 func TestAgentAcquireSkipsDeadSocket(t *testing.T) {
 	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2})
 	port, err := a.Listen()
