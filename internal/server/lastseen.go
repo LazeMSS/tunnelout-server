@@ -21,9 +21,10 @@ const lastSeenInterval = time.Minute
 type lastSeenStore struct {
 	path string
 
-	mu    sync.Mutex
-	times map[string]int64
-	dirty bool
+	mu     sync.Mutex
+	times  map[string]int64
+	dirty  bool
+	warned bool // the write error was logged once (save runs from one goroutine at a time)
 }
 
 // newLastSeenStore returns nil when last-seen is off or there is no clients file.
@@ -96,13 +97,37 @@ func (ls *lastSeenStore) save() {
 		return
 	}
 	tmp := ls.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		log.Printf("Last seen: can not write %s: %v", tmp, err)
-		return
+	err = os.WriteFile(tmp, data, 0o600)
+	if err == nil {
+		if err = os.Rename(tmp, ls.path); err == nil {
+			return
+		}
+		_ = os.Remove(tmp)
 	}
-	if err := os.Rename(tmp, ls.path); err != nil {
-		log.Printf("Last seen: can not replace %s: %v", ls.path, err)
+	// The folder may not be writable for the service user (code owned by another user): then
+	// write the file in place, which works when it was created once for that user.
+	if err2 := writeExisting(ls.path, data); err2 != nil {
+		ls.mu.Lock()
+		ls.dirty = true // try again next time
+		ls.mu.Unlock()
+		if !ls.warned {
+			ls.warned = true
+			log.Printf("Last seen: can not write %s (%v). Create it once for the service user, or set --last-seen-file / TO_LASTSEENFILE, or turn it off with --last-seen=false", ls.path, err2)
+		}
 	}
+}
+
+// writeExisting overwrites a file that must exist already.
+func writeExisting(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // noteOnline records the clients online right now and writes the file.
