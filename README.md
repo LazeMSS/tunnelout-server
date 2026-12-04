@@ -56,7 +56,8 @@ flags (`./tunnelout-server -h`). Real environment variables win over `.env.local
 - **The request log hides secrets**: `Cookie`, `Authorization` and key headers show as `[redacted]` in the
   tunnel dashboard and `/api/tunnels`, because the tunnel login is shared with its visitors.
 - **Client IP**: tunnels always get the real client IP as the last `X-Forwarded-For` entry and in
-  `X-Real-IP`, both for normal requests and WebSocket upgrades.
+  `X-Real-IP`, both for normal requests and WebSocket upgrades. They also get `X-Forwarded-Proto`
+  (`https` or `http`) and `X-Forwarded-Host`; values for these sent by the visitor are dropped.
 - **Tunnel basic auth also covers WebSocket upgrades**. Node let upgrades through without auth.
 - **TLS certificates are reloaded automatically** when the files change (checked at most once a minute), so
   a Let's Encrypt renewal needs no restart.

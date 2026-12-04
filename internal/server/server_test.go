@@ -155,6 +155,7 @@ func newBackend(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/headers", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{
 			"xff": r.Header.Get("X-Forwarded-For"), "real": r.Header.Get("X-Real-IP"), "host": r.Host,
+			"proto": r.Header.Get("X-Forwarded-Proto"), "fhost": r.Header.Get("X-Forwarded-Host"),
 		})
 	})
 	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
@@ -200,10 +201,12 @@ func TestTunnelProxying(t *testing.T) {
 	host := "myhost1." + testDomain
 
 	t.Run("forwarded headers cannot be spoofed", func(t *testing.T) {
-		resp := e.do("GET", host, "/headers", map[string]string{"X-Forwarded-For": "6.6.6.6", "X-Real-IP": "7.7.7.7"}, nil)
+		resp := e.do("GET", host, "/headers", map[string]string{"X-Forwarded-For": "6.6.6.6", "X-Real-IP": "7.7.7.7",
+			"X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"}, nil)
 		var got map[string]string
 		json.Unmarshal([]byte(readBody(t, resp)), &got)
-		if got["xff"] != "6.6.6.6, 127.0.0.1" || got["real"] != "127.0.0.1" || got["host"] != host {
+		if got["xff"] != "6.6.6.6, 127.0.0.1" || got["real"] != "127.0.0.1" || got["host"] != host ||
+			got["proto"] != "http" || got["fhost"] != host {
 			t.Fatalf("got %v", got)
 		}
 	})

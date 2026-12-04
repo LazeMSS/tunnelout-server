@@ -236,6 +236,15 @@ func (c *Client) rewrite(pr *httputil.ProxyRequest) {
 	pr.Out.URL.Host = "tunnel" // ignored: DialContext always hands out a tunnel socket
 	// pr.Out.Host keeps the original Host header, like the node server did.
 
+	// Tell the app behind the tunnel how the visitor reached it. ReverseProxy removed any
+	// X-Forwarded-Host/Proto the visitor sent, so these cannot be spoofed.
+	proto := "http"
+	if pr.In.TLS != nil {
+		proto = "https"
+	}
+	pr.Out.Header.Set("X-Forwarded-Proto", proto)
+	pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+
 	// Always pass on the real client ip: append it as the LAST X-Forwarded-For entry and
 	// overwrite X-Real-IP, so a client cannot spoof its address towards the tunnel client.
 	ip := RemoteIP(pr.In)
