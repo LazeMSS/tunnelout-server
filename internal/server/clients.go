@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -73,6 +74,9 @@ func (c *clientStore) loadFileLocked() error {
 		c.mu.Lock()
 		c.isArray, c.arr, c.keys, c.vals, c.loaded = true, arr, nil, map[string]any{}, true
 		c.mu.Unlock()
+		for _, k := range arr {
+			warnBadHostname(strings.ToLower(k))
+		}
 		return nil
 	}
 
@@ -83,7 +87,20 @@ func (c *clientStore) loadFileLocked() error {
 	c.mu.Lock()
 	c.isArray, c.arr, c.keys, c.vals, c.loaded = false, nil, keys, vals, true
 	c.mu.Unlock()
+	for _, k := range keys {
+		if h, ok := hostnameOf(vals[k]); ok {
+			warnBadHostname(h)
+		}
+	}
 	return nil
+}
+
+// warnBadHostname logs a reserved name that can not work as a subdomain. (Upper case is fine:
+// names are used in lower case, as the host of a request always is.)
+func warnBadHostname(h string) {
+	if !subdomainRe.MatchString(h) {
+		log.Printf("Clients file: hostname %q is not a valid subdomain (4-63 letters, digits and dashes); visitors can not reach it", h)
+	}
 }
 
 func decodeOrderedObject(data []byte) ([]string, map[string]any, error) {
@@ -126,13 +143,15 @@ func (c *clientStore) ensureLoaded() {
 	}
 }
 
+// hostnameOf returns the hostname of a clients file entry, in lower case: the host of a
+// request is matched in lower case, so a name like "myHouse" must become tunnel "myhouse".
 func hostnameOf(v any) (string, bool) {
 	switch t := v.(type) {
 	case string:
-		return t, t != ""
+		return strings.ToLower(t), t != ""
 	case map[string]any:
 		h, ok := t["hostname"].(string)
-		return h, ok && h != ""
+		return strings.ToLower(h), ok && h != ""
 	}
 	return "", false
 }
@@ -147,7 +166,7 @@ func (c *clientStore) lookup(key string) (string, bool) {
 	defer c.mu.Unlock()
 	if c.isArray {
 		if slices.Contains(c.arr, key) {
-			return key, true
+			return strings.ToLower(key), true
 		}
 		return "", false
 	}
@@ -212,6 +231,9 @@ func (c *clientStore) listWithStatus(online func(hostname string) bool) any {
 			entry["hostname"] = t
 		}
 		h, _ := hostnameOf(c.vals[k])
+		if h != "" {
+			entry["hostname"] = h // the name the tunnel really gets
+		}
 		entry["online"] = h != "" && online(h)
 		out.vals[k] = entry
 	}
@@ -225,7 +247,7 @@ func (c *clientStore) upsert(hostname string, body map[string]any) (int, string)
 	defer c.mu.Unlock()
 
 	if c.isArray {
-		if !slices.Contains(c.arr, hostname) {
+		if !slices.ContainsFunc(c.arr, func(k string) bool { return strings.EqualFold(k, hostname) }) {
 			c.arr = append(c.arr, hostname)
 		}
 		if err := c.writeLocked(); err != nil {
@@ -286,7 +308,7 @@ func (c *clientStore) remove(hostname string) (found bool, err error) {
 	defer c.mu.Unlock()
 	if c.isArray {
 		before := len(c.arr)
-		c.arr = slices.DeleteFunc(c.arr, func(k string) bool { return k == hostname })
+		c.arr = slices.DeleteFunc(c.arr, func(k string) bool { return strings.EqualFold(k, hostname) })
 		found = len(c.arr) != before
 	} else {
 		c.keys = slices.DeleteFunc(c.keys, func(k string) bool {

@@ -724,3 +724,44 @@ func TestClientIDFromHost(t *testing.T) {
 		t.Errorf("domain itself: %q", got)
 	}
 }
+
+func TestReservedHostnameIsLowerCased(t *testing.T) {
+	e := newTestEnv(t, nil)
+	if err := os.WriteFile(e.clientsFile, []byte(`{"MIXKEY": {"hostname": "MixedCase1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.clients.load(); err != nil {
+		t.Fatal(err)
+	}
+	be := newBackend(t)
+	info := e.openTunnel("/?new", map[string]string{"X-Client-Key": "MIXKEY"}, backendAddr(be), 1)
+	if info["id"] != "mixedcase1" {
+		t.Fatalf("id = %v", info["id"])
+	}
+	// visitors reach it: the host of a request is matched in lower case
+	resp := e.do("GET", "MixedCase1."+testDomain, "/headers", nil, nil)
+	if readBody(t, resp); resp.StatusCode != 200 {
+		t.Fatalf("visit: %d", resp.StatusCode)
+	}
+
+	admin := map[string]string{"Authorization": basic(dashUser, dashPass)}
+	resp = e.do("GET", testDomain, "/api/clients/", admin, nil)
+	if body := readBody(t, resp); !strings.Contains(body, `"hostname":"mixedcase1"`) || !strings.Contains(body, `"online":true`) {
+		t.Fatalf("clients list: %s", body)
+	}
+
+	js := map[string]string{"Authorization": basic(dashUser, dashPass), "Content-Type": "application/json"}
+	for _, bad := range []string{"no", "has_underscore", "api"} {
+		resp = e.do("POST", testDomain, "/api/clients/"+bad, js, strings.NewReader(`{"secret":"k9"}`))
+		if readBody(t, resp); resp.StatusCode != 400 {
+			t.Fatalf("POST %s: %d", bad, resp.StatusCode)
+		}
+	}
+	resp = e.do("POST", testDomain, "/api/clients/UPPER123", js, strings.NewReader(`{"secret":"k9"}`))
+	if readBody(t, resp); resp.StatusCode != 200 {
+		t.Fatalf("POST upper: %d", resp.StatusCode)
+	}
+	if data, _ := os.ReadFile(e.clientsFile); !strings.Contains(string(data), `"upper123"`) {
+		t.Fatalf("file: %s", data)
+	}
+}

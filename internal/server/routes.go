@@ -164,7 +164,11 @@ func (s *Server) handleClientsUpsert(w http.ResponseWriter, r *http.Request, p [
 	if !s.apiAuth(w, r) {
 		return
 	}
-	hostname := path.Base(p[0])
+	hostname := strings.ToLower(path.Base(p[0]))
+	if !subdomainRe.MatchString(hostname) || hostname == "api" {
+		errorJSON(w, http.StatusBadRequest, "Invalid hostname: use 4-63 lowercase letters, digits and dashes")
+		return
+	}
 
 	// Require JSON, also for the array form of the clients file that needs no body: a form on
 	// another site cannot send this content type, and a cross-site fetch with it needs a CORS
@@ -199,7 +203,7 @@ func (s *Server) handleClientsDelete(w http.ResponseWriter, r *http.Request, p [
 		s.errorPage(w, r, http.StatusNotFound)
 		return
 	}
-	hostname := path.Base(p[0])
+	hostname := strings.ToLower(path.Base(p[0]))
 	if !s.apiAuth(w, r) {
 		return
 	}
