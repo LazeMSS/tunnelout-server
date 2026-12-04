@@ -99,7 +99,7 @@ func (s *Server) handleNewTunnel(w http.ResponseWriter, r *http.Request) {
 	// A reserved name that is already connected: fail instead of handing out a random name
 	if clientReqHostName != "" && s.manager.HasClient(reqHostname) && !s.cfg.ClientOverride {
 		s.debugf("Subdomain %q is already in use", clientReqHostName)
-		errorJSON(w, http.StatusConflict, fmt.Sprintf("Suddomain %q is already in use.", clientReqHostName))
+		errorJSON(w, http.StatusConflict, fmt.Sprintf("Subdomain %q is already in use.", clientReqHostName))
 		return
 	}
 

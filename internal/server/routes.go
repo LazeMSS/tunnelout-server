@@ -191,7 +191,7 @@ func (s *Server) handleClientsUpsert(w http.ResponseWriter, r *http.Request, p [
 		return
 	}
 	s.debugf("API clients added: %s", hostname)
-	writeJSON(w, http.StatusOK, map[string]string{"status": `Client "` + hostname + `" addedd`})
+	writeJSON(w, http.StatusOK, map[string]string{"status": `Client "` + hostname + `" added`})
 }
 
 func (s *Server) handleClientsDelete(w http.ResponseWriter, r *http.Request, p []string) {
