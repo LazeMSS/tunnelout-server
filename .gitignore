@@ -6,3 +6,6 @@ dashboard/userfields.json
 /tunnelout-server
 /tunnelout-server.exe
 /dist/
+*.bak
+*.tmp
+lastseen.json

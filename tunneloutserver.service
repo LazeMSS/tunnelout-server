@@ -1,16 +1,25 @@
 [Unit]
-Description=tunnelout server
-After=multi-user.target
-Requires=network.target
+Description=tunnelOut server
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/ubuntu/tunnel-server/startserver.sh
+User=tunnelout
+Group=tunnelout
+# lets the service read the TLS key (see "Running it as a service" in README.md)
+SupplementaryGroups=ssl-cert
+WorkingDirectory=/opt/tunnelout-server
+ExecStart=/opt/tunnelout-server/startserver.sh
 Restart=always
 RestartSec=5
-# Add tunnelout user or use ubuntu
-User=tunnelout
+# ports 80 and 443 without running as root; survives rebuilds (unlike setcap on the binary)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
-
