@@ -366,7 +366,7 @@
 		{ key: 'sockets', label: 'Sockets', value: (r) => r.sockets, num: true },
 		{ key: 'requests', label: 'Requests', value: (r) => r.requests, num: true, cls: 'hide-sm' },
 		{ key: 'uptime', label: 'Uptime', value: (r) => r.uptime, num: true },
-		{ key: 'last', label: 'Last activity', value: (r) => r.last, num: true },
+		{ key: 'last', label: 'Last activity', value: (r) => r.last ?? r.lastSeen, num: true },
 	];
 
 	function showAdmin() {
@@ -455,7 +455,7 @@
 			for (const entry of Object.values(reserved)) {
 				const name = entry && entry.hostname;
 				if (name && !seen.has(name)) {
-					rows.push({ name, online: false, ip: '', agent: '', sockets: null, requests: null, uptime: null, last: null });
+					rows.push({ name, online: false, ip: '', agent: '', sockets: null, requests: null, uptime: null, last: null, lastSeen: entry.lastSeen || null });
 					seen.add(name);
 				}
 			}
@@ -585,7 +585,9 @@
 			el('td', { class: 'num' }, r.sockets === null ? '—' : fmtNum(r.sockets)),
 			el('td', { class: 'num hide-sm' }, r.requests === null ? '—' : fmtNum(r.requests)),
 			el('td', { class: 'num' }, r.uptime === null ? '—' : fmtDuration(r.uptime)),
-			el('td', { class: 'num', title: r.last ? fmtDate(r.last) : '' }, r.last ? fmtAgo(r.last) : '—'),
+			r.online || !r.lastSeen
+				? el('td', { class: 'num', title: r.last ? fmtDate(r.last) : '' }, r.last ? fmtAgo(r.last) : '—')
+				: el('td', { class: 'num dim', title: 'Last online ' + fmtDate(r.lastSeen) }, 'seen ' + fmtAgo(r.lastSeen)),
 			actions);
 	}
 
@@ -767,7 +769,8 @@
 		const entries = Object.entries(data).sort(([, a], [, b]) => (!!b.online - !!a.online) || byName(a).localeCompare(byName(b)));
 		const rows = entries.map(([key, entry]) => {
 			const tr = el('tr', { class: 'clickable', title: 'Edit client', on: { click: () => showEditorForm(entry, key) } },
-				el('td', { class: 'dot-col' }, el('span', { class: 'dot' + (entry.online ? ' on' : ''), title: entry.online ? 'Online' : 'Offline' })),
+				el('td', { class: 'dot-col' }, el('span', { class: 'dot' + (entry.online ? ' on' : ''),
+					title: entry.online ? 'Online' : entry.lastSeen ? 'Offline, last online ' + fmtAgo(entry.lastSeen) : 'Offline' })),
 				fields.map(([k]) => el('td', { class: k === 'hostname' ? 'name' : '', text: entry[k] === undefined ? '—' : String(entry[k]) })),
 				el('td', { class: 'actions' }, iconButton('trash', 'Delete client', (e) => { e.stopPropagation(); deleteClient(entry.hostname); }, 'danger')));
 			tr.dataset.search = Object.values(entry).join(' ').toLowerCase();

@@ -212,8 +212,35 @@ func (o orderedObject) MarshalJSON() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// listWithStatus returns the clients list for the API, with an "online" flag per client.
-func (c *clientStore) listWithStatus(online func(hostname string) bool) any {
+// reservedHostnames returns the hostnames of the clients file (in lower case), or nil if the
+// file is off or not loaded.
+func (c *clientStore) reservedHostnames() map[string]bool {
+	if !c.enabled() {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.loaded {
+		return nil
+	}
+	out := map[string]bool{}
+	if c.isArray {
+		for _, k := range c.arr {
+			out[strings.ToLower(k)] = true
+		}
+		return out
+	}
+	for _, v := range c.vals {
+		if h, ok := hostnameOf(v); ok {
+			out[h] = true
+		}
+	}
+	return out
+}
+
+// listWithStatus returns the clients list for the API, with an "online" flag per client and,
+// when known, "lastSeen": the last time it was online (Unix ms).
+func (c *clientStore) listWithStatus(online func(hostname string) bool, lastSeen func(hostname string) int64) any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.isArray {
@@ -235,6 +262,9 @@ func (c *clientStore) listWithStatus(online func(hostname string) bool) any {
 			entry["hostname"] = h // the name the tunnel really gets
 		}
 		entry["online"] = h != "" && online(h)
+		if t := lastSeen(h); t > 0 && h != "" {
+			entry["lastSeen"] = t
+		}
 		out.vals[k] = entry
 	}
 	return out

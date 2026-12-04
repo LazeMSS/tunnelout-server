@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/LazeMSS/tunnelout-server/internal/config"
 	"github.com/LazeMSS/tunnelout-server/internal/hri"
@@ -145,6 +146,10 @@ func (s *Server) handleNewTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	if cKey != "" {
 		s.conns.add(cKey, info.ID)
+	}
+	if s.lastSeen != nil && clientReqHostName != "" {
+		// noted now too, so a tunnel that is online for less than a minute is not missed
+		s.lastSeen.note([]string{info.ID}, s.clients.reservedHostnames(), time.Now())
 	}
 
 	// The client validates against this header

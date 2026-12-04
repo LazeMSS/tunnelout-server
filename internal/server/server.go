@@ -36,6 +36,7 @@ type Server struct {
 	// It is separate from attempts so a valid client key cannot reset a password guesser's count.
 	authAttempts *loginAttempts
 	conns        *connTracker
+	lastSeen     *lastSeenStore // nil when off
 	startedAt    time.Time
 	routes       []route
 }
@@ -49,6 +50,7 @@ func New(cfg *config.Config, dash fs.FS) (*Server, error) {
 		attempts:     newLoginAttempts(),
 		authAttempts: newLoginAttempts(),
 		conns:        newConnTracker(),
+		lastSeen:     newLastSeenStore(cfg.LastSeen, cfg.LastSeenFile, cfg.ClientsFile),
 		startedAt:    time.Now(),
 	}
 
@@ -119,6 +121,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	go s.attempts.cleanupLoop(ctx)
 	go s.authAttempts.cleanupLoop(ctx)
+	go s.lastSeenLoop(ctx)
 
 	errLog := log.New(io.Discard, "", 0)
 	if s.cfg.Debug {
@@ -179,6 +182,7 @@ func (s *Server) Run(ctx context.Context) error {
 	if redir != nil {
 		_ = redir.Shutdown(shutdownCtx)
 	}
+	s.noteOnline() // the tunnels below are about to close
 	for id := range s.manager.Snapshot() {
 		s.manager.RemoveClient(id)
 	}

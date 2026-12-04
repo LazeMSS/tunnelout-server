@@ -72,6 +72,8 @@ type Config struct {
 	KeyFile              string `json:"keyFile,omitempty"`
 	CertFile             string `json:"certFile,omitempty"`
 	ClientsFile          string `json:"clientsFile,omitempty"`
+	LastSeen             bool   `json:"lastSeen"`
+	LastSeenFile         string `json:"lastSeenFile,omitempty"`
 	MaxClientConnections int    `json:"maxClientConnections"`
 	ClientOverride       bool   `json:"clientOverride"`
 	TunnelIPCheck        string `json:"tunnelIpCheck"` // log, true or false
@@ -204,6 +206,10 @@ func Parse(args []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	lastSeenDef, err := envBool("TO_LASTSEEN", true)
+	if err != nil {
+		return nil, err
+	}
 
 	debugEnv := strings.Contains(os.Getenv("DEBUG"), "tunnelout") || strings.Contains(os.Getenv("DEBUG"), "lt:")
 
@@ -246,6 +252,8 @@ func Parse(args []string) (*Config, error) {
 	bindStr(&cfg.KeyFile, "key-file", "pf", envString("TO_KEY_FILE", ""), "Path to TLS private key (privkey.pem)")
 	bindStr(&cfg.CertFile, "cert-file", "cf", envString("TO_CERT_FILE", ""), "Path to TLS certificate chain (fullchain.pem)")
 	bindStr(&cfg.ClientsFile, "clients-file", "cl", envString("TO_CLIENTS_FILE", ""), "Path to clients JSON file")
+	bindBool(&cfg.LastSeen, "last-seen", "", lastSeenDef, "Remember when each client in the clients file was last online (--last-seen=false to turn off)")
+	bindStr(&cfg.LastSeenFile, "last-seen-file", "", envString("TO_LASTSEENFILE", ""), "Where to keep the last-seen times (default: lastseen.json next to the clients file)")
 	bindInt(&cfg.MaxClientConnections, "max-client-connections", "mc", maxClientConnsDef, "Max tunnels per client key")
 	bindBool(&cfg.ClientOverride, "client-override", "co", clientOverrideDef, "Allow client to override assigned subdomain")
 	bindStr(&cfg.TunnelIPCheck, "tunnel-ip-check", "", envString("TO_TUNNEL_IP_CHECK", "log"),

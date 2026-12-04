@@ -765,3 +765,66 @@ func TestReservedHostnameIsLowerCased(t *testing.T) {
 		t.Fatalf("file: %s", data)
 	}
 }
+
+func TestLastSeen(t *testing.T) {
+	e := newTestEnv(t, func(c *config.Config) { c.LastSeen = true })
+	file := filepath.Join(filepath.Dir(e.clientsFile), "lastseen.json")
+	be := newBackend(t)
+	e.openTunnel("/?new", map[string]string{"X-Client-Key": testKey}, backendAddr(be), 1)
+
+	// noted on creation, written by the loop (called directly here)
+	before := time.Now().UnixMilli()
+	e.srv.noteOnline()
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var times map[string]int64
+	if err := json.Unmarshal(data, &times); err != nil || times["myhost1"] < before {
+		t.Fatalf("file: %s (%v)", data, err)
+	}
+
+	// the tunnel goes away: the API still tells when it was last online
+	e.srv.manager.RemoveClient("myhost1")
+	admin := map[string]string{"Authorization": basic(dashUser, dashPass)}
+	resp := e.do("GET", testDomain, "/api/clients/", admin, nil)
+	var list map[string]map[string]any
+	if err := json.Unmarshal([]byte(readBody(t, resp)), &list); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := list[testKey]["lastSeen"].(float64); int64(got) != times["myhost1"] || list[testKey]["online"] != false {
+		t.Fatalf("api entry: %v", list[testKey])
+	}
+	if _, ok := list["OTHERKEY"]["lastSeen"]; ok {
+		t.Fatalf("never-seen client has lastSeen: %v", list["OTHERKEY"])
+	}
+
+	// survives a restart, and names no longer in the clients file are dropped
+	ls := newLastSeenStore(true, "", e.clientsFile)
+	if ls.get("myhost1") != times["myhost1"] {
+		t.Fatalf("reloaded: %d", ls.get("myhost1"))
+	}
+	ls.note(nil, map[string]bool{"other1": true}, time.Now())
+	if ls.get("myhost1") != 0 {
+		t.Fatal("removed client kept")
+	}
+	// an unreadable clients file (nil) drops nothing
+	ls2 := newLastSeenStore(true, "", e.clientsFile)
+	ls2.note(nil, nil, time.Now())
+	if ls2.get("myhost1") == 0 {
+		t.Fatal("dropped without a clients list")
+	}
+}
+
+func TestLastSeenOff(t *testing.T) {
+	if newLastSeenStore(false, "", "clients.json") != nil || newLastSeenStore(true, "", "") != nil {
+		t.Fatal("store made while off or without clients file")
+	}
+	e := newTestEnv(t, nil) // LastSeen false
+	be := newBackend(t)
+	e.openTunnel("/?new", map[string]string{"X-Client-Key": testKey}, backendAddr(be), 1)
+	e.srv.noteOnline()
+	if _, err := os.Stat(filepath.Join(filepath.Dir(e.clientsFile), "lastseen.json")); !os.IsNotExist(err) {
+		t.Fatalf("file written while off: %v", err)
+	}
+}

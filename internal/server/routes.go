@@ -153,7 +153,7 @@ func (s *Server) handleClientsList(w http.ResponseWriter, r *http.Request, _ []s
 		errorJSON(w, http.StatusInternalServerError, "Unable to read/parse the clients file")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.clients.listWithStatus(s.manager.HasClient))
+	writeJSON(w, http.StatusOK, s.clients.listWithStatus(s.manager.HasClient, s.lastSeen.get))
 }
 
 func (s *Server) handleClientsUpsert(w http.ResponseWriter, r *http.Request, p []string) {
