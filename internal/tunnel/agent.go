@@ -36,6 +36,8 @@ type AgentOptions struct {
 	Secure        bool
 	TLSConfig     *tls.Config
 	Debug         bool
+	// ListenHost is the address the tunnel port listens on; "" means all addresses.
+	ListenHost string
 	// AllowedIP is the address that opened the tunnel; IPCheck decides how sockets from
 	// other addresses are handled. An invalid (zero) AllowedIP disables the check.
 	AllowedIP netip.Addr
@@ -52,6 +54,7 @@ type TunnelAgent struct {
 	secure        bool
 	tlsConfig     *tls.Config
 	debug         bool
+	listenHost    string
 	allowedIP     netip.Addr
 	ipCheck       IPCheck
 
@@ -89,6 +92,7 @@ func NewTunnelAgent(opts AgentOptions) *TunnelAgent {
 		secure:        opts.Secure,
 		tlsConfig:     opts.TLSConfig,
 		debug:         opts.Debug,
+		listenHost:    opts.ListenHost,
 		allowedIP:     opts.AllowedIP.Unmap(),
 		ipCheck:       opts.IPCheck,
 		onOnline:      opts.OnOnline,
@@ -122,9 +126,9 @@ func (a *TunnelAgent) Listen() (int, error) {
 			a.mu.Unlock()
 			return 0, errors.New("secure agent requires a TLS config")
 		}
-		ln, err = tls.Listen("tcp", ":0", a.tlsConfig)
+		ln, err = tls.Listen("tcp", net.JoinHostPort(a.listenHost, "0"), a.tlsConfig)
 	} else {
-		ln, err = net.Listen("tcp", ":0")
+		ln, err = net.Listen("tcp", net.JoinHostPort(a.listenHost, "0"))
 	}
 	if err != nil {
 		return 0, err

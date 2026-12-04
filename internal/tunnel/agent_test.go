@@ -55,7 +55,7 @@ func dialTLS(t *testing.T, port int) (*tls.Conn, error) {
 }
 
 func TestAgentIdleSocketsOverTLS(t *testing.T) {
-	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 3, Secure: true, TLSConfig: testTLSConfig(t)})
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: 3, Secure: true, TLSConfig: testTLSConfig(t)})
 	port, err := a.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestAgentIPCheck(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2,
+			a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: 2,
 				AllowedIP: netip.MustParseAddr(tc.allowed), IPCheck: tc.check})
 			port, err := a.Listen()
 			if err != nil {
@@ -159,7 +159,7 @@ func TestAgentIPCheck(t *testing.T) {
 // either with that caller or back in the idle pool, never in limbo (counted but unusable).
 func TestAgentHandoffRaceLosesNoSocket(t *testing.T) {
 	const n = 400
-	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: n})
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: n})
 	port, err := a.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +222,7 @@ func TestAgentSurvivesTemporaryAcceptErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := &flakyListener{Listener: inner, fails: 3, err: &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", syscall.EMFILE)}}
-	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2})
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: 2})
 	a.listener = ln
 	go a.acceptLoop(ln)
 	defer a.Close()
@@ -239,7 +239,7 @@ func TestAgentSurvivesTemporaryAcceptErrors(t *testing.T) {
 }
 
 func TestAgentCloseClosesSocketsInUse(t *testing.T) {
-	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2})
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: 2})
 	port, err := a.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +270,7 @@ func TestAgentCloseClosesSocketsInUse(t *testing.T) {
 }
 
 func TestAgentAcquireSkipsDeadSocket(t *testing.T) {
-	a := NewTunnelAgent(AgentOptions{ClientID: "t", MaxTCPSockets: 2})
+	a := NewTunnelAgent(AgentOptions{ClientID: "t", ListenHost: "127.0.0.1", MaxTCPSockets: 2})
 	port, err := a.Listen()
 	if err != nil {
 		t.Fatal(err)

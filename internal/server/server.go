@@ -76,6 +76,7 @@ func New(cfg *config.Config, dash fs.FS) (*Server, error) {
 		TLSConfig:  s.tlsConfig,
 		Debug:      cfg.Debug,
 		IPCheck:    ipCheck,
+		ListenHost: tunnelListenHost(cfg.IPAddress),
 	})
 	if err != nil {
 		return nil, err
@@ -83,6 +84,15 @@ func New(cfg *config.Config, dash fs.FS) (*Server, error) {
 	s.manager = manager
 	s.routes = s.buildRoutes()
 	return s, nil
+}
+
+// tunnelListenHost is where the tunnel ports listen: all addresses (IPv4 and IPv6) unless the
+// server is bound to one specific address with --ipaddress.
+func tunnelListenHost(ip string) string {
+	if ip == "" || ip == "0.0.0.0" {
+		return ""
+	}
+	return ip
 }
 
 func (s *Server) debugf(format string, args ...any) {

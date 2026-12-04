@@ -17,6 +17,8 @@ type ManagerOptions struct {
 	// TLSConfig is used for the tunnel listeners when Secure is set.
 	TLSConfig *tls.Config
 	Debug     bool
+	// ListenHost is the address the tunnel ports listen on; "" means all addresses.
+	ListenHost string
 	// IPCheck is applied to tunnel sockets from another address than the one that opened the tunnel.
 	IPCheck IPCheck
 }
@@ -70,6 +72,7 @@ func (m *ClientManager) NewClient(id, authUser, authPass, ipAddr, agentName stri
 		Secure:        m.opts.Secure,
 		TLSConfig:     m.opts.TLSConfig,
 		Debug:         m.opts.Debug,
+		ListenHost:    m.opts.ListenHost,
 		AllowedIP:     allowedIP,
 		IPCheck:       m.opts.IPCheck,
 		OnOnline: func() {
