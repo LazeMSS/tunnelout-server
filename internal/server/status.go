@@ -18,6 +18,9 @@ type statusClient struct {
 	IPAdr        string `json:"ip_adr"`
 	LastActivity int64  `json:"lastActivity"`
 	Uptime       int64  `json:"uptime"`
+	Agent        string `json:"agent"`
+	Sockets      int    `json:"sockets"`  // connected tunnel sockets
+	Requests     int64  `json:"requests"` // proxied since the tunnel opened
 }
 
 type statusEnv struct {
@@ -60,6 +63,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []string
 			IPAdr:        c.IPAddr,
 			LastActivity: c.LastActivityMillis(),
 			Uptime:       int64(time.Since(c.ConnectedAt).Seconds()),
+			Agent:        c.AgentName,
+			Sockets:      c.Agent.ConnectedSockets(),
+			Requests:     c.Requests(),
 		}
 	}
 

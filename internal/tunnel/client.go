@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,6 +55,8 @@ type Client struct {
 	onClose   func()
 	transport *http.Transport
 	proxy     *httputil.ReverseProxy
+
+	requests atomic.Int64 // requests proxied since the tunnel opened
 
 	mu             sync.Mutex
 	lastActivity   time.Time
@@ -207,7 +210,13 @@ func (c *Client) Stats() map[string]any {
 
 	stats["last10request"] = reqs
 	stats["lastActivity"] = lastAct
+	stats["requests"] = c.Requests()
 	return stats
+}
+
+// Requests returns the number of requests proxied since the tunnel opened.
+func (c *Client) Requests() int64 {
+	return c.requests.Load()
 }
 
 // sharedPoolTransport lets WebSocket upgrades use the same tunnel sockets as other requests.
@@ -232,6 +241,7 @@ func (s sharedPoolTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 
 // HandleRequest proxies an HTTP request, including protocol upgrades such as WebSockets, over the tunnel.
 func (c *Client) HandleRequest(w http.ResponseWriter, r *http.Request) {
+	c.requests.Add(1)
 	c.mu.Lock()
 	c.lastActivity = time.Now()
 	c.mu.Unlock()

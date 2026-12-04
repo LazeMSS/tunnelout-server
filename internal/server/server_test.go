@@ -283,7 +283,8 @@ func TestTunnelProxying(t *testing.T) {
 	t.Run("status api lists the tunnel", func(t *testing.T) {
 		resp := e.do("GET", testDomain, "/api/status", map[string]string{"Authorization": basic(dashUser, dashPass)}, nil)
 		body := readBody(t, resp)
-		if resp.StatusCode != 200 || !strings.Contains(body, `"myhost1":{"ip_adr":"127.0.0.1"`) || strings.Contains(body, dashPass) || strings.Contains(body, testAPIKey) {
+		if resp.StatusCode != 200 || !strings.Contains(body, `"myhost1":{"ip_adr":"127.0.0.1"`) || strings.Contains(body, dashPass) || strings.Contains(body, testAPIKey) ||
+			!strings.Contains(body, `"sockets":`) || !strings.Contains(body, `"requests":`) {
 			t.Fatalf("status %d body %s", resp.StatusCode, body)
 		}
 	})
