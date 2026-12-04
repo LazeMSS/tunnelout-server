@@ -163,7 +163,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		errCh <- err
 	}()
-	log.Printf("tunnelout-server %s listening on %s (%s)", config.Version, srv.Addr, s.schema())
+	log.Printf("tunnelout-server %s listening on %s (%s)", config.FullVersion(), srv.Addr, s.schema())
 
 	select {
 	case err := <-errCh:

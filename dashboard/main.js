@@ -146,6 +146,12 @@
 		return String(v);
 	}
 
+	// versionText is "version 1.0.0 (a0208bf)": the commit shows which build is deployed.
+	function versionText(p) {
+		if (!p || !p.version) return '';
+		return 'version ' + p.version + (p.revision ? ` (${p.revision})` : '');
+	}
+
 	function parseMB(s) {
 		return Number(String(s ?? '').replace(/\s*MB$/i, '')) || 0;
 	}
@@ -416,7 +422,7 @@
 		}
 		items.push(kpi('Sockets', fmtNum(sum('sockets')), `up to ${fmtNum(args.maxSockets || 0)} per tunnel`));
 		items.push(kpi('Requests', fmtNum(sum('requests')), 'since the open tunnels connected'));
-		items.push(kpi('Server uptime', fmtDuration(env.uptime), s.packinfo && s.packinfo.version ? 'version ' + s.packinfo.version : ''));
+		items.push(kpi('Server uptime', fmtDuration(env.uptime), versionText(s.packinfo)));
 
 		const total = parseMB(os.total_mem), free = parseMB(os.free_mem);
 		if (total > 0) {
@@ -555,7 +561,7 @@
 		const panels = [
 			detailsPanel('d-system', 'System', [os.hostname, os.platform].filter(Boolean).join(' · '), kvList(system, '', special)),
 			detailsPanel('d-config', 'Configuration', args && args.domain ? args.domain : '', kvList(Object.assign(config, args))),
-			detailsPanel('d-package', 'Package', s.packinfo ? `${s.packinfo.name || ''} ${s.packinfo.version || ''}` : '', kvList(s.packinfo)),
+			detailsPanel('d-package', 'Package', s.packinfo ? `${s.packinfo.name || ''} ${versionText(s.packinfo).replace(/^version /, '')}` : '', kvList(s.packinfo)),
 		];
 		if (!details.childElementCount) details.append(...panels);
 	}

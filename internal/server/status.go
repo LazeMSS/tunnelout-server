@@ -125,6 +125,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []string
 		PackInfo: map[string]any{
 			"name":        config.PackageName,
 			"version":     config.Version,
+			"revision":    config.Revision(),
 			"description": "expose localhost to the world",
 			"license":     "MIT",
 			"repository":  map[string]string{"type": "git", "url": "git@github.com:LazeMSS/tunnelout-server.git"},

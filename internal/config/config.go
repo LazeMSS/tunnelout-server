@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -20,6 +21,41 @@ const (
 	// so it must stay identical to what the node server sent.
 	ServerHeader = "tunnelout-server/0.6"
 )
+
+// Revision is the git commit the binary was built from (short hash, "-dirty" with uncommitted
+// changes), or "" when unknown. go build stamps it when building inside a git checkout.
+func Revision() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	var rev, dirty string
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			if s.Value == "true" {
+				dirty = "-dirty"
+			}
+		}
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if rev == "" {
+		return ""
+	}
+	return rev + dirty
+}
+
+// FullVersion is Version plus the revision when known, e.g. "1.0.0 (a0208bf)".
+func FullVersion() string {
+	if r := Revision(); r != "" {
+		return Version + " (" + r + ")"
+	}
+	return Version
+}
 
 // Config holds all server configuration parsed from CLI flags and TO_* environment variables.
 type Config struct {
@@ -232,7 +268,7 @@ func Parse(args []string) (*Config, error) {
 	}
 
 	if showVersion {
-		fmt.Println(Version)
+		fmt.Println(FullVersion())
 		os.Exit(0)
 	}
 
