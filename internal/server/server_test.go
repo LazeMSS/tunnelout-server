@@ -552,6 +552,25 @@ func TestClientsConcurrentUpserts(t *testing.T) {
 	}
 }
 
+func TestLoginAttemptsPerIPv6Network(t *testing.T) {
+	l := newLoginAttempts()
+	for i := 1; i <= maxFailedLogins+1; i++ {
+		l.fail(fmt.Sprintf("2001:db8:1:2::%x", i)) // a new address in the same /64 each time
+	}
+	if !l.blocked("2001:db8:1:2::ffff") {
+		t.Fatal("other addresses in the /64 are not blocked")
+	}
+	if l.blocked("2001:db8:1:3::1") {
+		t.Fatal("another /64 is blocked")
+	}
+	for i := 1; i <= maxFailedLogins+1; i++ {
+		l.fail("192.0.2.1")
+	}
+	if !l.blocked("::ffff:192.0.2.1") || l.blocked("192.0.2.2") {
+		t.Fatal("IPv4 must be blocked per address, also when written as IPv4-mapped IPv6")
+	}
+}
+
 func TestLoginBlocking(t *testing.T) {
 	e := newTestEnv(t, nil)
 	h := map[string]string{"User-Agent": "tunnelout/1.0", "X-Client-Key": "WRONGKEY"}

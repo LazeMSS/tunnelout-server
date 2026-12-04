@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -29,10 +30,26 @@ func newLoginAttempts() *loginAttempts {
 	return &loginAttempts{entries: map[string]*loginAttempt{}}
 }
 
+// attemptKey is what attempts are counted per: the address for IPv4, the /64 network for IPv6,
+// since one IPv6 host usually has a whole /64 and could otherwise switch address per attempt.
+func attemptKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if p, err := addr.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return addr.String()
+}
+
 func (l *loginAttempts) blocked(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e, ok := l.entries[ip]
+	e, ok := l.entries[attemptKey(ip)]
 	return ok && e.release.After(time.Now())
 }
 
@@ -40,10 +57,11 @@ func (l *loginAttempts) fail(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	e, ok := l.entries[ip]
+	key := attemptKey(ip)
+	e, ok := l.entries[key]
 	if !ok {
 		e = &loginAttempt{}
-		l.entries[ip] = e
+		l.entries[key] = e
 	}
 	e.count++
 	e.lastSeen = now
@@ -55,7 +73,7 @@ func (l *loginAttempts) fail(ip string) {
 func (l *loginAttempts) success(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.entries, ip)
+	delete(l.entries, attemptKey(ip))
 }
 
 func (l *loginAttempts) cleanup(now time.Time) {
