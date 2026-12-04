@@ -193,8 +193,11 @@ func (s *Server) adminCredsOK(r *http.Request) bool {
 	return basicAuthMatches(r.Header.Get("Authorization"), s.cfg.DashboardUser, s.cfg.DashboardPass)
 }
 
-func setAuthTypeCookie(w http.ResponseWriter, value string) {
-	http.SetCookie(w, &http.Cookie{Name: "authType", Value: value, Path: "/", SameSite: http.SameSiteLaxMode})
+// setAuthTypeCookie tells the dashboard script which login was used. The script reads it, so it
+// cannot be HttpOnly; it is Secure when the server runs https.
+func (s *Server) setAuthTypeCookie(w http.ResponseWriter, value string) {
+	http.SetCookie(w, &http.Cookie{Name: "authType", Value: value, Path: "/", SameSite: http.SameSiteLaxMode,
+		Secure: !s.cfg.Insecure})
 }
 
 // adminAuthCheck validates the admin dashboard login. A wrong login counts as a failed attempt,
@@ -221,7 +224,7 @@ func (s *Server) adminAuthCheck(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	s.authAttempts.success(ip)
-	setAuthTypeCookie(w, "admin")
+	s.setAuthTypeCookie(w, "admin")
 	return true
 }
 
@@ -240,7 +243,7 @@ func (s *Server) clientAuth(w http.ResponseWriter, r *http.Request, c tunnelClie
 	}
 	if s.adminCredsOK(r) {
 		s.authAttempts.success(ip)
-		setAuthTypeCookie(w, "admin")
+		s.setAuthTypeCookie(w, "admin")
 		return true
 	}
 	if !c.HasAuth() {
@@ -254,7 +257,7 @@ func (s *Server) clientAuth(w http.ResponseWriter, r *http.Request, c tunnelClie
 	}
 	// No success() here: the tunnel login is shared with visitors, and resetting the count on
 	// it would let anyone who knows it keep guessing the admin password.
-	setAuthTypeCookie(w, "client")
+	s.setAuthTypeCookie(w, "client")
 	return true
 }
 
