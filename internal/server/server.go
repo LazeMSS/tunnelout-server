@@ -210,6 +210,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	client := s.manager.GetClient(clientID)
 	if client == nil {
+		// The 404 page needs its logo and favicon from this host too
+		if m := gfxPathRe.FindStringSubmatch(r.URL.Path); m != nil {
+			if s.serveDashFile(w, r, m[1]+".png", http.StatusOK, false) {
+				return
+			}
+		} else if r.URL.Path == "/favicon.ico" {
+			if s.serveDashFile(w, r, "favicon.ico", http.StatusOK, false) {
+				return
+			}
+		}
 		s.debugf("Client(%s) request: %q client not found!", clientIP, clientID)
 		s.errorPage(w, r, http.StatusNotFound)
 		return

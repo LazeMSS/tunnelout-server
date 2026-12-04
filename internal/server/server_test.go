@@ -252,6 +252,17 @@ func TestTunnelProxying(t *testing.T) {
 		if readBody(t, resp); resp.StatusCode != 404 {
 			t.Fatalf("status %d", resp.StatusCode)
 		}
+		// but the 404 page's logo and favicon load from the same host
+		for _, p := range []string{"/dashboard/gfx/logo.png", "/favicon.ico"} {
+			resp = e.do("GET", "nope1."+testDomain, p, nil, nil)
+			if readBody(t, resp); resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "image/") {
+				t.Fatalf("%s: %d %s", p, resp.StatusCode, resp.Header.Get("Content-Type"))
+			}
+		}
+		resp = e.do("GET", "nope1."+testDomain, "/dashboard/gfx/nothing.png", nil, nil)
+		if readBody(t, resp); resp.StatusCode != 404 {
+			t.Fatalf("missing gfx: %d", resp.StatusCode)
+		}
 	})
 
 	t.Run("reserved hostname in use gives 409 or 406", func(t *testing.T) {
