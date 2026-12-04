@@ -13,7 +13,13 @@ import (
 	"strings"
 )
 
-const Version = "0.6.0-go"
+const (
+	Version     = "0.6.0-go"
+	PackageName = "tunnelout-server"
+	// ServerHeader is sent when a tunnel is created; existing clients validate against it,
+	// so it must stay identical to what the node server sent.
+	ServerHeader = "tunnelout-server/0.6"
+)
 
 // Config holds all server configuration parsed from CLI flags and TO_* environment variables.
 type Config struct {
@@ -112,8 +118,11 @@ func envBool(key string, def bool) (bool, error) {
 
 // Parse loads .env, reads TO_* environment variables, parses CLI flags, and validates the configuration.
 func Parse(args []string) (*Config, error) {
-	if err := LoadDotEnv(".env"); err != nil {
-		return nil, fmt.Errorf("failed to load .env: %w", err)
+	// .env.local wins over .env; real environment variables win over both
+	for _, f := range []string{".env.local", ".env"} {
+		if err := LoadDotEnv(f); err != nil {
+			return nil, fmt.Errorf("failed to load %s: %w", f, err)
+		}
 	}
 
 	portDef, err := envInt("TO_PORT", 443)

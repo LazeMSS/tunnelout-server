@@ -1,0 +1,451 @@
+package server
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LazeMSS/tunnelout-go/internal/config"
+)
+
+const (
+	testDomain = "tunnel.test"
+	testKey    = "SECRETKEY1"
+	testAPIKey = "apikey-123"
+	dashUser   = "admin"
+	dashPass   = "abcDEF12!x"
+)
+
+type testEnv struct {
+	t           *testing.T
+	srv         *Server
+	http        *httptest.Server
+	clientsFile string
+}
+
+func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	clientsFile := filepath.Join(dir, "clients.json")
+	if err := os.WriteFile(clientsFile, []byte(`{"`+testKey+`": "myhost1", "OTHERKEY": {"hostname": "other1", "note": "x"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Port: 1, IPAddress: "127.0.0.1", Domain: testDomain, MaxSockets: 4,
+		Landing: "https://example.com/", ClientValid: "tunnelout", Insecure: true,
+		ClientsFile: clientsFile, MaxClientConnections: 1, APIKey: testAPIKey,
+		DashboardUser: dashUser, DashboardPass: dashPass, SiteTitle: "MyTitle",
+		SiteFavicon: "favicon.ico", SiteFaviconPNG: "/dashboard/gfx/favicon-32x32.png", LogoURL: "/dashboard/gfx/logo.png",
+	}
+	if mutate != nil {
+		mutate(cfg)
+	}
+	s, err := New(cfg, os.DirFS("../../dashboard"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s)
+	t.Cleanup(func() {
+		for id := range s.manager.Snapshot() {
+			s.manager.RemoveClient(id)
+		}
+		ts.Close()
+	})
+	return &testEnv{t: t, srv: s, http: ts, clientsFile: clientsFile}
+}
+
+// do sends a request to the test server with the given Host header.
+func (e *testEnv) do(method, host, path string, hdr map[string]string, body io.Reader) *http.Response {
+	e.t.Helper()
+	req, _ := http.NewRequest(method, e.http.URL+path, body)
+	req.Host = host
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return resp
+}
+
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
+}
+
+// openTunnel requests a tunnel and connects `sockets` tunnel sockets that pipe to backend.
+func (e *testEnv) openTunnel(path string, hdr map[string]string, backend string, sockets int) map[string]any {
+	e.t.Helper()
+	h := map[string]string{"User-Agent": "tunnelout/1.0"}
+	for k, v := range hdr {
+		h[k] = v
+	}
+	resp := e.do("GET", testDomain, path, h, nil)
+	body := readBody(e.t, resp)
+	if resp.StatusCode != 200 {
+		e.t.Fatalf("tunnel creation failed: %d %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Server"); got != config.ServerHeader {
+		e.t.Fatalf("server header = %q", got)
+	}
+	var info map[string]any
+	_ = json.Unmarshal([]byte(body), &info)
+	port := int(info["port"].(float64))
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < sockets; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				tc, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+				if err != nil {
+					return
+				}
+				bc, err := net.Dial("tcp", backend)
+				if err != nil {
+					tc.Close()
+					return
+				}
+				done := make(chan struct{}, 2)
+				go func() { io.Copy(bc, tc); done <- struct{}{} }()
+				go func() { io.Copy(tc, bc); done <- struct{}{} }()
+				<-done
+				tc.Close()
+				bc.Close()
+			}
+		}()
+	}
+	e.t.Cleanup(func() { close(stop) })
+	// wait until the sockets are connected
+	id := info["id"].(string)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if c := e.srv.manager.GetClient(id); c != nil && c.Agent.ConnectedSockets() == sockets {
+			return info
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatalf("tunnel sockets did not connect")
+	return nil
+}
+
+func newBackend(t *testing.T) *httptest.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/headers", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]string{
+			"xff": r.Header.Get("X-Forwarded-For"), "real": r.Header.Get("X-Real-IP"), "host": r.Host,
+		})
+	})
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: first\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(1500 * time.Millisecond)
+		io.WriteString(w, "data: second\n\n")
+	})
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\nX-Seen-Real-IP: %s\r\n\r\n", r.Header.Get("X-Real-IP"))
+		brw.Flush()
+		io.Copy(conn, brw) // echo
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func backendAddr(ts *httptest.Server) string { return strings.TrimPrefix(ts.URL, "http://") }
+
+func basic(u, p string) string {
+	req, _ := http.NewRequest("GET", "/", nil)
+	req.SetBasicAuth(u, p)
+	return req.Header.Get("Authorization")
+}
+
+func TestTunnelProxying(t *testing.T) {
+	e := newTestEnv(t, nil)
+	be := newBackend(t)
+	info := e.openTunnel("/?new", map[string]string{"X-Client-Key": testKey}, backendAddr(be), 2)
+	if info["id"] != "myhost1" {
+		t.Fatalf("expected reserved hostname myhost1, got %v", info["id"])
+	}
+	if info["url"] != "http://myhost1."+testDomain {
+		t.Fatalf("url = %v", info["url"])
+	}
+	host := "myhost1." + testDomain
+
+	t.Run("forwarded headers cannot be spoofed", func(t *testing.T) {
+		resp := e.do("GET", host, "/headers", map[string]string{"X-Forwarded-For": "6.6.6.6", "X-Real-IP": "7.7.7.7"}, nil)
+		var got map[string]string
+		json.Unmarshal([]byte(readBody(t, resp)), &got)
+		if got["xff"] != "6.6.6.6, 127.0.0.1" || got["real"] != "127.0.0.1" || got["host"] != host {
+			t.Fatalf("got %v", got)
+		}
+	})
+
+	t.Run("streaming is not buffered", func(t *testing.T) {
+		start := time.Now()
+		resp := e.do("GET", host, "/stream", nil, nil)
+		defer resp.Body.Close()
+		line, err := bufio.NewReader(resp.Body).ReadString('\n')
+		if err != nil || line != "data: first\n" {
+			t.Fatalf("line %q err %v", line, err)
+		}
+		if el := time.Since(start); el > time.Second {
+			t.Fatalf("first event took %v - response is buffered", el)
+		}
+	})
+
+	t.Run("websocket style upgrade", func(t *testing.T) {
+		conn, err := net.Dial("tcp", backendAddr(e.http))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: echo\r\nX-Real-IP: 9.9.9.9\r\n\r\n", host)
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != 101 {
+			t.Fatalf("resp %v err %v", resp, err)
+		}
+		if ip := resp.Header.Get("X-Seen-Real-IP"); ip != "127.0.0.1" {
+			t.Fatalf("backend saw X-Real-IP %q", ip)
+		}
+		io.WriteString(conn, "ping")
+		buf := make([]byte, 4)
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+			t.Fatalf("echo %q err %v", buf, err)
+		}
+	})
+
+	t.Run("unknown subdomain gives 404", func(t *testing.T) {
+		resp := e.do("GET", "nope1."+testDomain, "/", nil, nil)
+		if readBody(t, resp); resp.StatusCode != 404 {
+			t.Fatalf("status %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("reserved hostname in use gives 409 or 406", func(t *testing.T) {
+		resp := e.do("GET", testDomain, "/?new", map[string]string{"User-Agent": "tunnelout/1.0", "X-Client-Key": testKey}, nil)
+		if readBody(t, resp); resp.StatusCode != 409 {
+			t.Fatalf("status %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("tunnel status api", func(t *testing.T) {
+		resp := e.do("GET", testDomain, "/api/tunnels/myhost1", map[string]string{"X-Api-Key": testAPIKey}, nil)
+		body := readBody(t, resp)
+		if resp.StatusCode != 200 || !strings.Contains(body, `"last10request":[{`) || !strings.Contains(body, `"ip":"127.0.0.1"`) {
+			t.Fatalf("status %d body %s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("status api lists the tunnel", func(t *testing.T) {
+		resp := e.do("GET", testDomain, "/api/status", map[string]string{"Authorization": basic(dashUser, dashPass)}, nil)
+		body := readBody(t, resp)
+		if resp.StatusCode != 200 || !strings.Contains(body, `"myhost1":{"ip_adr":"127.0.0.1"`) || strings.Contains(body, dashPass) || strings.Contains(body, testAPIKey) {
+			t.Fatalf("status %d body %s", resp.StatusCode, body)
+		}
+	})
+}
+
+func TestTunnelBasicAuth(t *testing.T) {
+	e := newTestEnv(t, func(c *config.Config) { c.PublicServer = true })
+	be := newBackend(t)
+	info := e.openTunnel("/secured1", map[string]string{"X-Authuser": "bob", "X-Authpass": "pw"}, backendAddr(be), 1)
+	if info["dashboard"] != "http://"+testDomain+"/dashboard/c/secured1/" {
+		t.Fatalf("dashboard = %v", info["dashboard"])
+	}
+	host := "secured1." + testDomain
+
+	resp := e.do("GET", host, "/headers", nil, nil)
+	if body := readBody(t, resp); resp.StatusCode != 401 || resp.Header.Get("WWW-Authenticate") == "" || strings.Contains(body, "_SITETITLE_") {
+		t.Fatalf("no auth: %d", resp.StatusCode)
+	}
+	// graphics for the 401 page are served without auth
+	resp = e.do("GET", host, "/dashboard/gfx/logo.png", nil, nil)
+	if readBody(t, resp); resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("gfx: %d", resp.StatusCode)
+	}
+	resp = e.do("GET", host, "/headers", map[string]string{"Authorization": basic("bob", "pw")}, nil)
+	if readBody(t, resp); resp.StatusCode != 200 {
+		t.Fatalf("with auth: %d", resp.StatusCode)
+	}
+
+	// upgrades need auth too
+	conn, _ := net.Dial("tcp", backendAddr(e.http))
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", host)
+	r, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil || r.StatusCode != 401 {
+		t.Fatalf("upgrade without auth: %v %v", r, err)
+	}
+
+	// client dashboard: client login and admin login both work
+	resp = e.do("GET", testDomain, "/dashboard/c/secured1/", map[string]string{"Authorization": basic("bob", "pw")}, nil)
+	if body := readBody(t, resp); resp.StatusCode != 200 || !strings.Contains(body, "MyTitle") {
+		t.Fatalf("client dash: %d", resp.StatusCode)
+	}
+	if !strings.Contains(resp.Header.Get("Set-Cookie"), "authType=client") {
+		t.Fatalf("cookie %q", resp.Header.Get("Set-Cookie"))
+	}
+	resp = e.do("GET", testDomain, "/dashboard/c/secured1", nil, nil)
+	if readBody(t, resp); resp.StatusCode != 301 || resp.Header.Get("Location") != "/dashboard/c/secured1/" {
+		t.Fatalf("redirect: %d %s", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestDashboardAndClientsAPI(t *testing.T) {
+	e := newTestEnv(t, nil)
+	admin := map[string]string{"Authorization": basic(dashUser, dashPass)}
+
+	resp := e.do("GET", testDomain, "/dashboard/", nil, nil)
+	if readBody(t, resp); resp.StatusCode != 401 {
+		t.Fatalf("dash no auth: %d", resp.StatusCode)
+	}
+	resp = e.do("GET", testDomain, "/dashboard", admin, nil)
+	if readBody(t, resp); resp.StatusCode != 301 {
+		t.Fatalf("dash redirect: %d", resp.StatusCode)
+	}
+	resp = e.do("GET", testDomain, "/dashboard/", admin, nil)
+	if body := readBody(t, resp); resp.StatusCode != 200 || !strings.Contains(body, "MyTitle") || strings.Contains(body, "_LOGOURL_") {
+		t.Fatalf("dash: %d", resp.StatusCode)
+	}
+	resp = e.do("GET", testDomain, "/dashboard/main.js", admin, nil)
+	if readBody(t, resp); resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/javascript") {
+		t.Fatalf("main.js: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	resp = e.do("GET", testDomain, "/dashboard/../../go.mod", admin, nil)
+	if body := readBody(t, resp); strings.Contains(body, "module ") {
+		t.Fatal("path traversal")
+	}
+
+	// landing redirect and agent validation
+	resp = e.do("GET", testDomain, "/", nil, nil)
+	if readBody(t, resp); resp.StatusCode != 302 || resp.Header.Get("Location") != "https://example.com/" {
+		t.Fatalf("landing: %d", resp.StatusCode)
+	}
+	resp = e.do("GET", testDomain, "/?new", map[string]string{"User-Agent": "curl/8"}, nil)
+	if readBody(t, resp); resp.StatusCode != 307 {
+		t.Fatalf("agent check: %d", resp.StatusCode)
+	}
+	resp = e.do("POST", testDomain, "/api/status", admin, nil)
+	if readBody(t, resp); resp.StatusCode != 405 {
+		t.Fatalf("method: %d", resp.StatusCode)
+	}
+
+	// add, conflict, list, rename secret, delete
+	post := func(host, body string) *http.Response {
+		h := map[string]string{"X-Api-Key": testAPIKey, "Content-Type": "application/json"}
+		return e.do("POST", testDomain, "/api/clients/"+host, h, strings.NewReader(body))
+	}
+	if r := post("newhost", `{"secret":"NEWKEY","note":"hello"}`); readBody(t, r) == "" || r.StatusCode != 200 {
+		t.Fatalf("add: %d", r.StatusCode)
+	}
+	if r := post("myhost1", `{"secret":"NEWKEY"}`); readBody(t, r) == "" || r.StatusCode != 409 {
+		t.Fatalf("conflict: %d", r.StatusCode)
+	}
+	if r := post("newhost", `{"secret":"NEWKEY","newsecret":"OTHERKEY"}`); readBody(t, r) == "" || r.StatusCode != 409 {
+		t.Fatalf("secret conflict: %d", r.StatusCode)
+	}
+	if r := post("newhost", `{"secret":"NEWKEY","newsecret":"RENAMED","note":"x"}`); readBody(t, r) == "" || r.StatusCode != 200 {
+		t.Fatalf("rename: %d", r.StatusCode)
+	}
+	data, _ := os.ReadFile(e.clientsFile)
+	s := string(data)
+	if !(strings.Index(s, testKey) < strings.Index(s, "OTHERKEY") && strings.Index(s, "OTHERKEY") < strings.Index(s, "RENAMED")) || strings.Contains(s, "NEWKEY") || strings.Contains(s, "online") {
+		t.Fatalf("clients file order/content wrong:\n%s", s)
+	}
+
+	resp = e.do("GET", testDomain, "/api/clients/", map[string]string{"X-Api-Key": testAPIKey}, nil)
+	if body := readBody(t, resp); !strings.HasPrefix(body, `{"`+testKey+`":{"hostname":"myhost1","online":false}`) {
+		t.Fatalf("list: %s", body)
+	}
+
+	resp = e.do("DELETE", testDomain, "/api/clients/newhost", map[string]string{"X-Api-Key": testAPIKey}, nil)
+	if readBody(t, resp); resp.StatusCode != 200 {
+		t.Fatalf("delete: %d", resp.StatusCode)
+	}
+	resp = e.do("DELETE", testDomain, "/api/clients/newhost", map[string]string{"X-Api-Key": testAPIKey}, nil)
+	if readBody(t, resp); resp.StatusCode != 404 {
+		t.Fatalf("delete again: %d", resp.StatusCode)
+	}
+	resp = e.do("GET", testDomain, "/api/clients/reload", map[string]string{"X-Api-Key": "wrong"}, nil)
+	if readBody(t, resp); resp.StatusCode != 401 {
+		t.Fatalf("bad api key: %d", resp.StatusCode)
+	}
+}
+
+func TestLoginBlocking(t *testing.T) {
+	e := newTestEnv(t, nil)
+	h := map[string]string{"User-Agent": "tunnelout/1.0", "X-Client-Key": "WRONGKEY"}
+	for i := 1; i <= 6; i++ {
+		resp := e.do("GET", testDomain, "/?new", h, nil)
+		if readBody(t, resp); resp.StatusCode != 403 {
+			t.Fatalf("attempt %d: %d", i, resp.StatusCode)
+		}
+	}
+	h["X-Client-Key"] = testKey // even a valid key is blocked now
+	resp := e.do("GET", testDomain, "/?new", h, nil)
+	if readBody(t, resp); resp.StatusCode != 429 {
+		t.Fatalf("expected 429, got %d", resp.StatusCode)
+	}
+	// an active block survives the cleanup, even when the first failure is old
+	e.srv.attempts.entries["127.0.0.1"].lastSeen = time.Now().Add(-time.Hour)
+	e.srv.attempts.cleanup(time.Now())
+	if !e.srv.attempts.blocked("127.0.0.1") {
+		t.Fatal("cleanup removed an active block")
+	}
+}
+
+func TestClientIDFromHost(t *testing.T) {
+	s := &Server{cfg: &config.Config{}}
+	cases := map[string]string{
+		"foo.styrdithus.dk":     "foo",
+		"foo.styrdithus.dk:443": "foo",
+		"styrdithus.dk":         "",
+		"a.b.example.co.uk":     "a.b",
+		"127.0.0.1:8080":        "",
+		"[::1]:80":              "",
+		"localhost":             "",
+		"FOO.Styrdithus.DK.":    "foo",
+	}
+	for in, want := range cases {
+		if got := s.clientIDFromHost(in); got != want {
+			t.Errorf("%q: got %q want %q", in, got, want)
+		}
+	}
+	s.cfg.Domain = "t.example.com"
+	if got := s.clientIDFromHost("abc.t.example.com"); got != "abc" {
+		t.Errorf("with domain: %q", got)
+	}
+	if got := s.clientIDFromHost("t.example.com"); got != "" {
+		t.Errorf("domain itself: %q", got)
+	}
+}

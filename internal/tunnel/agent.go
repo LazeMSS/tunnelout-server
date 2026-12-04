@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 )
 
 const DefaultMaxSockets = 10
@@ -18,7 +19,7 @@ type AgentOptions struct {
 	ClientID      string
 	MaxTCPSockets int
 	Secure        bool
-	TLSCert       *tls.Certificate
+	TLSConfig     *tls.Config
 	Debug         bool
 	OnOnline      func()
 	OnOffline     func()
@@ -30,7 +31,7 @@ type TunnelAgent struct {
 	clientID      string
 	maxTCPSockets int
 	secure        bool
-	tlsCert       *tls.Certificate
+	tlsConfig     *tls.Config
 	debug         bool
 
 	onOnline  func()
@@ -62,7 +63,7 @@ func NewTunnelAgent(opts AgentOptions) *TunnelAgent {
 		clientID:      opts.ClientID,
 		maxTCPSockets: maxSock,
 		secure:        opts.Secure,
-		tlsCert:       opts.TLSCert,
+		tlsConfig:     opts.TLSConfig,
 		debug:         opts.Debug,
 		onOnline:      opts.OnOnline,
 		onOffline:     opts.OnOffline,
@@ -88,13 +89,16 @@ func (a *TunnelAgent) Listen() (int, error) {
 
 	var ln net.Listener
 	var err error
-	if a.secure && a.tlsCert != nil {
-		tlsCfg := &tls.Config{
-			Certificates: []tls.Certificate{*a.tlsCert},
+	if a.secure {
+		if a.tlsConfig == nil {
+			a.mu.Lock()
+			a.started = false
+			a.mu.Unlock()
+			return 0, errors.New("secure agent requires a TLS config")
 		}
-		ln, err = tls.Listen("tcp", "0.0.0.0:0", tlsCfg)
+		ln, err = tls.Listen("tcp", ":0", a.tlsConfig)
 	} else {
-		ln, err = net.Listen("tcp", "0.0.0.0:0")
+		ln, err = net.Listen("tcp", ":0")
 	}
 	if err != nil {
 		return 0, err
@@ -124,8 +128,27 @@ func (a *TunnelAgent) acceptLoop(ln net.Listener) {
 			a.Close()
 			return
 		}
+		if tc, ok := conn.(*tls.Conn); ok {
+			// Finish the TLS handshake before the socket counts as connected (like node's
+			// 'secureConnection'); Go would otherwise only do it on first use.
+			go a.handshake(tc)
+			continue
+		}
 		a.handleIncomingConn(conn)
 	}
+}
+
+const handshakeTimeout = 10 * time.Second
+
+func (a *TunnelAgent) handshake(conn *tls.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		a.logf("TLS handshake failed from %s: %v", conn.RemoteAddr(), err)
+		_ = conn.Close()
+		return
+	}
+	a.handleIncomingConn(conn)
 }
 
 func (a *TunnelAgent) handleIncomingConn(raw net.Conn) {
@@ -255,6 +278,13 @@ func (a *TunnelAgent) Stats() map[string]any {
 	return map[string]any{
 		"connectedSockets": a.connectedSockets,
 	}
+}
+
+// ConnectedSockets returns the number of tunnel sockets currently connected.
+func (a *TunnelAgent) ConnectedSockets() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.connectedSockets
 }
 
 // Secure returns whether the agent uses TLS.

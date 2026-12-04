@@ -1,0 +1,295 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"slices"
+	"sync"
+)
+
+// clientStore is the clients file: either an object of secret -> hostname / {hostname, ...},
+// or an array of keys where the key is also the hostname. The key order of the file is kept.
+type clientStore struct {
+	path string
+
+	mu      sync.Mutex
+	loaded  bool
+	isArray bool
+	arr     []string
+	keys    []string       // object keys in file order
+	vals    map[string]any // secret -> string | map[string]any
+}
+
+func newClientStore(path string) *clientStore {
+	return &clientStore{path: path, vals: map[string]any{}}
+}
+
+func (c *clientStore) enabled() bool { return c.path != "" }
+
+// load (re)reads the clients file. On failure the previous content is kept.
+func (c *clientStore) load() error {
+	if !c.enabled() {
+		return nil
+	}
+	data, err := os.ReadFile(c.path)
+	if err != nil {
+		return fmt.Errorf("%q file not found or unreadable: %w", c.path, err)
+	}
+
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '[' {
+		var arr []string
+		if err := json.Unmarshal(data, &arr); err != nil {
+			return fmt.Errorf("unable to parse the clients file: %w", err)
+		}
+		c.mu.Lock()
+		c.isArray, c.arr, c.keys, c.vals, c.loaded = true, arr, nil, map[string]any{}, true
+		c.mu.Unlock()
+		return nil
+	}
+
+	keys, vals, err := decodeOrderedObject(data)
+	if err != nil {
+		return fmt.Errorf("unable to parse the clients file: %w", err)
+	}
+	c.mu.Lock()
+	c.isArray, c.arr, c.keys, c.vals, c.loaded = false, nil, keys, vals, true
+	c.mu.Unlock()
+	return nil
+}
+
+func decodeOrderedObject(data []byte) ([]string, map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, nil, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, nil, errors.New("expected a JSON object or array")
+	}
+	var keys []string
+	vals := map[string]any{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, nil, err
+		}
+		key, _ := tok.(string)
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return nil, nil, err
+		}
+		if _, dup := vals[key]; !dup {
+			keys = append(keys, key)
+		}
+		vals[key] = v
+	}
+	return keys, vals, nil
+}
+
+func (c *clientStore) ensureLoaded() {
+	c.mu.Lock()
+	loaded := c.loaded
+	c.mu.Unlock()
+	if !loaded {
+		_ = c.load()
+	}
+}
+
+func hostnameOf(v any) (string, bool) {
+	switch t := v.(type) {
+	case string:
+		return t, t != ""
+	case map[string]any:
+		h, ok := t["hostname"].(string)
+		return h, ok && h != ""
+	}
+	return "", false
+}
+
+// lookup returns the reserved hostname for a client key.
+func (c *clientStore) lookup(key string) (string, bool) {
+	if !c.enabled() || key == "" {
+		return "", false
+	}
+	c.ensureLoaded()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isArray {
+		if slices.Contains(c.arr, key) {
+			return key, true
+		}
+		return "", false
+	}
+	v, ok := c.vals[key]
+	if !ok {
+		return "", false
+	}
+	return hostnameOf(v)
+}
+
+func (c *clientStore) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isArray {
+		return len(c.arr)
+	}
+	return len(c.keys)
+}
+
+// orderedObject marshals as a JSON object with keys in the given order.
+type orderedObject struct {
+	keys []string
+	vals map[string]any
+}
+
+func (o orderedObject) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, k := range o.keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kb, _ := json.Marshal(k)
+		vb, err := json.Marshal(o.vals[k])
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(kb)
+		buf.WriteByte(':')
+		buf.Write(vb)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// listWithStatus returns the clients list for the API, with an "online" flag per client.
+func (c *clientStore) listWithStatus(online func(hostname string) bool) any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isArray {
+		return slices.Clone(c.arr)
+	}
+	out := orderedObject{keys: slices.Clone(c.keys), vals: make(map[string]any, len(c.vals))}
+	for _, k := range c.keys {
+		entry := map[string]any{}
+		switch t := c.vals[k].(type) {
+		case map[string]any:
+			for fk, fv := range t {
+				entry[fk] = fv
+			}
+		case string:
+			entry["hostname"] = t
+		}
+		h, _ := hostnameOf(c.vals[k])
+		entry["online"] = h != "" && online(h)
+		out.vals[k] = entry
+	}
+	return out
+}
+
+// upsert adds or updates a client from the dashboard/API. body holds "secret", optionally
+// "newsecret", and any other fields to store. Returns an HTTP status and error message.
+func (c *clientStore) upsert(hostname string, body map[string]any) (int, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.isArray {
+		if !slices.Contains(c.arr, hostname) {
+			c.arr = append(c.arr, hostname)
+		}
+		if err := c.writeLocked(); err != nil {
+			return http.StatusInternalServerError, "Failed to write clients file"
+		}
+		return http.StatusOK, ""
+	}
+
+	secret, _ := body["secret"].(string)
+	if body == nil || secret == "" {
+		return http.StatusNotFound, "Invalid JSON data"
+	}
+
+	// hostname reserved by another client?
+	for _, k := range c.keys {
+		if h, _ := hostnameOf(c.vals[k]); h == hostname && k != secret {
+			return http.StatusConflict, "Conflict - hostname reserved by another client!"
+		}
+	}
+
+	entry := make(map[string]any, len(body))
+	for k, v := range body {
+		if k != "secret" && k != "newsecret" {
+			entry[k] = v
+		}
+	}
+	entry["hostname"] = hostname
+
+	newSecret, _ := body["newsecret"].(string)
+	if newSecret != "" && newSecret != secret {
+		if _, used := c.vals[newSecret]; used {
+			return http.StatusConflict, "Conflict - secret used by another client!"
+		}
+		// rename the key in place (or append if the old secret did not exist)
+		if i := slices.Index(c.keys, secret); i >= 0 {
+			c.keys[i] = newSecret
+			delete(c.vals, secret)
+		} else {
+			c.keys = append(c.keys, newSecret)
+		}
+		c.vals[newSecret] = entry
+	} else {
+		if _, exists := c.vals[secret]; !exists {
+			c.keys = append(c.keys, secret)
+		}
+		c.vals[secret] = entry
+	}
+
+	if err := c.writeLocked(); err != nil {
+		return http.StatusInternalServerError, "Failed to write clients file"
+	}
+	return http.StatusOK, ""
+}
+
+// remove deletes every client with the given hostname. found reports whether any existed.
+func (c *clientStore) remove(hostname string) (found bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.isArray {
+		before := len(c.arr)
+		c.arr = slices.DeleteFunc(c.arr, func(k string) bool { return k == hostname })
+		found = len(c.arr) != before
+	} else {
+		c.keys = slices.DeleteFunc(c.keys, func(k string) bool {
+			if h, _ := hostnameOf(c.vals[k]); h == hostname {
+				delete(c.vals, k)
+				found = true
+				return true
+			}
+			return false
+		})
+	}
+	if !found {
+		return false, nil
+	}
+	return true, c.writeLocked()
+}
+
+// writeLocked writes the file in place (not via rename) so ownership and ACLs are kept.
+func (c *clientStore) writeLocked() error {
+	var v any = orderedObject{keys: c.keys, vals: c.vals}
+	if c.isArray {
+		v = c.arr
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(c.path, data, 0o640); err != nil {
+		return fmt.Errorf("failed to write clients file: %w", err)
+	}
+	return nil
+}

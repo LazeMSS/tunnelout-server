@@ -2,31 +2,35 @@ package tunnel
 
 import (
 	"context"
-	"io"
+	"errors"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 )
 
-const gracePeriod = 1000 * time.Millisecond
+// gracePeriod is how long a client may stay without tunnel sockets before it is removed.
+const gracePeriod = 5 * time.Second
 
 // RequestLog stores metadata for one proxied request (used by the dashboard).
 type RequestLog struct {
-	URL        string      `json:"url"`
-	IP         string      `json:"ip"`
-	ReqTime    int64       `json:"reqTime"`
-	Method     string      `json:"method"`
-	Headers    http.Header `json:"headers"`
-	StatusCode int         `json:"statusCode,omitempty"`
+	URL        string            `json:"url"`
+	IP         string            `json:"ip"`
+	ReqTime    int64             `json:"reqTime"`
+	Method     string            `json:"method"`
+	Headers    map[string]string `json:"headers"`
+	StatusCode int               `json:"statusCode,omitempty"`
 }
 
 // ClientOptions configures a Client.
 type ClientOptions struct {
 	ID        string
 	Agent     *TunnelAgent
+	MaxConns  int
 	AuthUser  string
 	AuthPass  string
 	IPAddr    string
@@ -48,6 +52,7 @@ type Client struct {
 	debug     bool
 	onClose   func()
 	transport *http.Transport
+	proxy     *httputil.ReverseProxy
 
 	mu             sync.Mutex
 	lastActivity   time.Time
@@ -55,6 +60,10 @@ type Client struct {
 	graceTimer     *time.Timer
 	closed         bool
 }
+
+type ctxKey int
+
+const reqLogKey ctxKey = 0
 
 // NewClient creates a Client and starts its initial grace timer.
 func NewClient(opts ClientOptions) *Client {
@@ -72,22 +81,57 @@ func NewClient(opts ClientOptions) *Client {
 		onClose:      opts.OnClose,
 	}
 
+	maxConns := opts.MaxConns
+	if maxConns <= 0 {
+		maxConns = DefaultMaxSockets
+	}
 	c.transport = &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return c.Agent.Acquire(ctx)
 		},
-		MaxIdleConns:        1,
-		MaxIdleConnsPerHost: 1,
+		// Keep every tunnel socket in the pool: closing an idle one would drop a tunnel socket
+		// and force the remote client to reconnect it.
+		MaxIdleConns:        maxConns,
+		MaxIdleConnsPerHost: maxConns,
+		IdleConnTimeout:     0,
 		DisableCompression:  true,
 	}
 
+	c.proxy = &httputil.ReverseProxy{
+		Rewrite:       c.rewrite,
+		Transport:     c.transport,
+		FlushInterval: -1, // stream responses (SSE, long polling) without buffering
+		ModifyResponse: func(resp *http.Response) error {
+			c.finishRequest(resp.Request.Context(), resp.StatusCode)
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			c.finishRequest(r.Context(), http.StatusBadGateway)
+			if c.debug && !errors.Is(err, context.Canceled) {
+				log.Printf("[Client:%s] proxy error for %s: %v", c.ID, r.URL.RequestURI(), err)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		},
+		ErrorLog: log.New(discard{}, "", 0),
+	}
+
 	c.mu.Lock()
-	c.graceTimer = time.AfterFunc(gracePeriod, func() {
-		c.Close()
-	})
+	c.graceTimer = time.AfterFunc(gracePeriod, c.graceExpired)
 	c.mu.Unlock()
 
 	return c
+}
+
+type discard struct{}
+
+func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+func (c *Client) graceExpired() {
+	// Online/offline callbacks can race; never drop a client that has live tunnel sockets.
+	if c.Agent.ConnectedSockets() > 0 {
+		return
+	}
+	c.Close()
 }
 
 // MarkOnline cancels the grace timeout when a tunnel socket connects.
@@ -113,9 +157,7 @@ func (c *Client) MarkOffline() {
 	if c.graceTimer != nil {
 		c.graceTimer.Stop()
 	}
-	c.graceTimer = time.AfterFunc(gracePeriod, func() {
-		c.Close()
-	})
+	c.graceTimer = time.AfterFunc(gracePeriod, c.graceExpired)
 	if c.debug {
 		log.Printf("[Client:%s] offline (grace timer started)", c.ID)
 	}
@@ -171,151 +213,79 @@ func (c *Client) Stats() map[string]any {
 	return stats
 }
 
-func (c *Client) recordRequest(rl RequestLog) {
+// HandleRequest proxies an HTTP request, including protocol upgrades such as WebSockets, over the tunnel.
+func (c *Client) HandleRequest(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	c.lastActivity = time.Now()
+	c.mu.Unlock()
+
+	rl := &RequestLog{
+		URL:     r.URL.RequestURI(),
+		IP:      RemoteIP(r),
+		ReqTime: time.Now().UnixMilli(),
+		Method:  r.Method,
+		Headers: flattenHeaders(r),
+	}
+	c.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), reqLogKey, rl)))
+}
+
+// rewrite builds the outgoing request. httputil.ReverseProxy has already removed hop-by-hop
+// and X-Forwarded-* headers from pr.Out at this point.
+func (c *Client) rewrite(pr *httputil.ProxyRequest) {
+	pr.Out.URL.Scheme = "http"
+	pr.Out.URL.Host = "tunnel" // ignored: DialContext always hands out a tunnel socket
+	// pr.Out.Host keeps the original Host header, like the node server did.
+
+	// Always pass on the real client ip: append it as the LAST X-Forwarded-For entry and
+	// overwrite X-Real-IP, so a client cannot spoof its address towards the tunnel client.
+	ip := RemoteIP(pr.In)
+	if ip == "" {
+		return
+	}
+	if prior := pr.In.Header.Values("X-Forwarded-For"); len(prior) > 0 {
+		pr.Out.Header.Set("X-Forwarded-For", strings.Join(prior, ", ")+", "+ip)
+	} else {
+		pr.Out.Header.Set("X-Forwarded-For", ip)
+	}
+	pr.Out.Header.Set("X-Real-IP", ip)
+}
+
+func (c *Client) finishRequest(ctx context.Context, status int) {
+	rl, ok := ctx.Value(reqLogKey).(*RequestLog)
+	if !ok {
+		return
+	}
+	entry := *rl
+	entry.StatusCode = status
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastActivity = time.Now()
-	c.last10Requests = append([]RequestLog{rl}, c.last10Requests...)
+	c.last10Requests = append([]RequestLog{entry}, c.last10Requests...)
 	if len(c.last10Requests) > 10 {
 		c.last10Requests = c.last10Requests[:10]
 	}
 }
 
-// HandleRequest proxies an HTTP request (or delegates Upgrade requests) over the tunnel.
-func (c *Client) HandleRequest(w http.ResponseWriter, r *http.Request) {
-	if isUpgradeRequest(r) {
-		c.HandleUpgrade(w, r)
-		return
+// flattenHeaders returns the request headers as lowercase name -> value, the way node exposes them.
+func flattenHeaders(r *http.Request) map[string]string {
+	out := make(map[string]string, len(r.Header)+1)
+	if r.Host != "" {
+		out["host"] = r.Host
 	}
-
-	c.mu.Lock()
-	c.lastActivity = time.Now()
-	c.mu.Unlock()
-
-	clientIP := extractClientIP(r)
-	reqLog := RequestLog{
-		URL:     r.URL.RequestURI(),
-		IP:      clientIP,
-		ReqTime: time.Now().UnixMilli(),
-		Method:  r.Method,
-		Headers: r.Header.Clone(),
+	for k, v := range r.Header {
+		out[strings.ToLower(k)] = strings.Join(v, ", ")
 	}
-
-	outReq := r.Clone(r.Context())
-	outReq.URL.Scheme = "http"
-	outReq.URL.Host = "localhost"
-	outReq.RequestURI = ""
-	if outReq.Header.Get("X-Forwarded-For") == "" && clientIP != "" {
-		outReq.Header.Set("X-Forwarded-For", clientIP)
-	}
-
-	resp, err := c.transport.RoundTrip(outReq)
-	if err != nil {
-		if c.debug {
-			log.Printf("[Client:%s] proxy error for %s: %v", c.ID, r.URL.RequestURI(), err)
-		}
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	for k, vals := range resp.Header {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-
-	reqLog.StatusCode = resp.StatusCode
-	c.recordRequest(reqLog)
-
-	_, _ = io.Copy(w, resp.Body)
+	return out
 }
 
-// HandleUpgrade hijacks the client connection and pipes raw bytes for WebSockets / upgrades.
-func (c *Client) HandleUpgrade(w http.ResponseWriter, r *http.Request) {
-	clientIP := extractClientIP(r)
-	c.recordRequest(RequestLog{
-		URL:     r.URL.RequestURI(),
-		IP:      clientIP,
-		ReqTime: time.Now().UnixMilli(),
-		Method:  r.Method,
-		Headers: r.Header.Clone(),
-	})
-
-	tunnelConn, err := c.Agent.Acquire(r.Context())
-	if err != nil {
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-		return
-	}
-
-	rc := http.NewResponseController(w)
-	clientConn, brw, err := rc.Hijack()
-	if err != nil {
-		_ = tunnelConn.Close()
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	if r.Header.Get("X-Forwarded-For") == "" && clientIP != "" {
-		r.Header.Set("X-Forwarded-For", clientIP)
-	}
-
-	if err := r.Write(tunnelConn); err != nil {
-		_ = tunnelConn.Close()
-		_ = clientConn.Close()
-		return
-	}
-
-	// Flush any buffered bytes from the client reader before raw copy
-	if brw != nil && brw.Reader.Buffered() > 0 {
-		buf := make([]byte, brw.Reader.Buffered())
-		n, _ := brw.Reader.Read(buf)
-		if n > 0 {
-			if _, err := tunnelConn.Write(buf[:n]); err != nil {
-				_ = tunnelConn.Close()
-				_ = clientConn.Close()
-				return
-			}
-		}
-	}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, tunnelConn)
-		_ = clientConn.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(tunnelConn, clientConn)
-		_ = tunnelConn.Close()
-	}()
-	wg.Wait()
-}
-
-func isUpgradeRequest(r *http.Request) bool {
-	if r.Header.Get("Upgrade") == "" {
-		return false
-	}
-	for _, v := range r.Header.Values("Connection") {
-		for _, part := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func extractClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		return xff
-	}
+// RemoteIP returns the address of the peer connected to this server. It never looks at headers.
+func RemoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
 	}
 	return host
 }

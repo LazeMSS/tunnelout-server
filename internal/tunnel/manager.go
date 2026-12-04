@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"crypto/tls"
+	"errors"
 	"log"
 	"sync"
 
@@ -12,9 +13,9 @@ import (
 type ManagerOptions struct {
 	MaxSockets int
 	Secure     bool
-	KeyFile    string
-	CertFile   string
-	Debug      bool
+	// TLSConfig is used for the tunnel listeners when Secure is set.
+	TLSConfig *tls.Config
+	Debug     bool
 }
 
 // ClientInfo is returned when a new tunnel is created.
@@ -28,27 +29,21 @@ type ClientInfo struct {
 
 // ClientManager manages active tunnel clients.
 type ClientManager struct {
-	opts    ManagerOptions
-	tlsCert *tls.Certificate
+	opts ManagerOptions
 
 	mu      sync.RWMutex
 	clients map[string]*Client
 }
 
-// NewClientManager creates a ClientManager and preloads TLS certificates if secure.
+// NewClientManager creates a ClientManager.
 func NewClientManager(opts ManagerOptions) (*ClientManager, error) {
-	m := &ClientManager{
+	if opts.Secure && opts.TLSConfig == nil {
+		return nil, errors.New("secure client manager requires a TLS config")
+	}
+	return &ClientManager{
 		opts:    opts,
 		clients: make(map[string]*Client),
-	}
-	if opts.Secure {
-		cert, err := tls.LoadX509KeyPair(opts.CertFile, opts.KeyFile)
-		if err != nil {
-			return nil, err
-		}
-		m.tlsCert = &cert
-	}
-	return m, nil
+	}, nil
 }
 
 // NewClient allocates a new tunnel with the requested ID (or a random one on collision).
@@ -69,7 +64,7 @@ func (m *ClientManager) NewClient(id, authUser, authPass, ipAddr, agentName stri
 		ClientID:      id,
 		MaxTCPSockets: m.opts.MaxSockets,
 		Secure:        m.opts.Secure,
-		TLSCert:       m.tlsCert,
+		TLSConfig:     m.opts.TLSConfig,
 		Debug:         m.opts.Debug,
 		OnOnline: func() {
 			if client != nil {
@@ -92,6 +87,7 @@ func (m *ClientManager) NewClient(id, authUser, authPass, ipAddr, agentName stri
 	client = NewClient(ClientOptions{
 		ID:        id,
 		Agent:     agent,
+		MaxConns:  m.opts.MaxSockets,
 		AuthUser:  authUser,
 		AuthPass:  authPass,
 		IPAddr:    ipAddr,
