@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -112,7 +113,7 @@ func NewClient(opts ClientOptions) *Client {
 			}
 			w.WriteHeader(http.StatusBadGateway)
 		},
-		ErrorLog: log.New(discard{}, "", 0),
+		ErrorLog: log.New(io.Discard, "", 0),
 	}
 
 	c.mu.Lock()
@@ -121,10 +122,6 @@ func NewClient(opts ClientOptions) *Client {
 
 	return c
 }
-
-type discard struct{}
-
-func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 func (c *Client) graceExpired() {
 	// Online/offline callbacks can race; never drop a client that has live tunnel sockets.

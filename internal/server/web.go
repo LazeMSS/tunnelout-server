@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/LazeMSS/tunnelout-server/internal/tunnel"
 )
@@ -260,5 +259,3 @@ func (s *Server) clientAuth(w http.ResponseWriter, r *http.Request, c tunnelClie
 	s.setAuthTypeCookie(w, "client")
 	return true
 }
-
-func millis(t time.Time) int64 { return t.UnixMilli() }

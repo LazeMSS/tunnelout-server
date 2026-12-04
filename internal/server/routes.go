@@ -280,7 +280,7 @@ func (s *Server) handleTunnelStatus(w http.ResponseWriter, r *http.Request, p []
 			KeepAlive:   true,
 			KeepAliveMs: 1000,
 			LastAct:     client.LastActivityMillis(),
-			ConnectedAt: millis(client.ConnectedAt),
+			ConnectedAt: client.ConnectedAt.UnixMilli(),
 			Uptime:      int64(time.Since(client.ConnectedAt).Seconds()),
 		},
 		Stats: client.Stats(),

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -107,7 +108,7 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.attempts.cleanupLoop(ctx)
 	go s.authAttempts.cleanupLoop(ctx)
 
-	errLog := log.New(discard{}, "", 0)
+	errLog := log.New(io.Discard, "", 0)
 	if s.cfg.Debug {
 		errLog = log.Default()
 	}
@@ -172,10 +173,6 @@ func (s *Server) Run(ctx context.Context) error {
 	_ = srv.Shutdown(shutdownCtx)
 	return nil
 }
-
-type discard struct{}
-
-func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 // ServeHTTP routes a request to a tunnel (by subdomain) or to the main application.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
