@@ -166,11 +166,17 @@ func (s *Server) handleClientsUpsert(w http.ResponseWriter, r *http.Request, p [
 	}
 	hostname := path.Base(p[0])
 
+	// Require JSON, also for the array form of the clients file that needs no body: a form on
+	// another site cannot send this content type, and a cross-site fetch with it needs a CORS
+	// preflight this server never allows. Without the check, a page could add a client through
+	// the browser's cached admin login (CSRF).
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		errorJSON(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
 	var body map[string]any
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		if err := readJSONBody(r, &body); err != nil {
-			body = nil
-		}
+	if err := readJSONBody(r, &body); err != nil {
+		body = nil
 	}
 
 	var status int

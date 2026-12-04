@@ -586,6 +586,26 @@ func TestMaskSecretArgs(t *testing.T) {
 	}
 }
 
+func TestClientsUpsertRequiresJSON(t *testing.T) {
+	for _, form := range []string{"object", "array"} {
+		t.Run(form, func(t *testing.T) {
+			e := newTestEnv(t, nil)
+			if form == "array" {
+				os.WriteFile(e.clientsFile, []byte(`["myhost1"]`), 0o600)
+			}
+			// what a cross-site HTML form can send, with the browser's cached admin login
+			h := map[string]string{"Authorization": basic(dashUser, dashPass), "Content-Type": "text/plain"}
+			resp := e.do("POST", testDomain, "/api/clients/evilhost", h, strings.NewReader(`{"secret":"EVILKEY"}`))
+			if readBody(t, resp); resp.StatusCode != http.StatusUnsupportedMediaType {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			if data, _ := os.ReadFile(e.clientsFile); strings.Contains(string(data), "evil") {
+				t.Fatalf("client added: %s", data)
+			}
+		})
+	}
+}
+
 func TestLoginBlocking(t *testing.T) {
 	e := newTestEnv(t, nil)
 	h := map[string]string{"User-Agent": "tunnelout/1.0", "X-Client-Key": "WRONGKEY"}
