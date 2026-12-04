@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"slices"
@@ -16,7 +17,11 @@ import (
 type clientStore struct {
 	path string
 
-	mu      sync.Mutex
+	// fileMu serializes file access: a change holds it from reading the file to writing it,
+	// so a concurrent load or change cannot make it lose another change.
+	fileMu sync.Mutex
+
+	mu      sync.Mutex // protects the fields below
 	loaded  bool
 	isArray bool
 	arr     []string
@@ -32,6 +37,25 @@ func (c *clientStore) enabled() bool { return c.path != "" }
 
 // load (re)reads the clients file. On failure the previous content is kept.
 func (c *clientStore) load() error {
+	c.fileMu.Lock()
+	defer c.fileMu.Unlock()
+	return c.loadFileLocked()
+}
+
+// modify reloads the file and runs fn (which changes the store and writes it) without letting
+// any other load or change in between.
+func (c *clientStore) modify(fn func()) error {
+	c.fileMu.Lock()
+	defer c.fileMu.Unlock()
+	if err := c.loadFileLocked(); err != nil {
+		return err
+	}
+	fn()
+	return nil
+}
+
+// loadFileLocked reads the file; fileMu must be held.
+func (c *clientStore) loadFileLocked() error {
 	if !c.enabled() {
 		return nil
 	}
@@ -96,7 +120,9 @@ func (c *clientStore) ensureLoaded() {
 	loaded := c.loaded
 	c.mu.Unlock()
 	if !loaded {
-		_ = c.load()
+		if err := c.load(); err != nil {
+			log.Printf("Clients file load failed: %v", err)
+		}
 	}
 }
 
@@ -278,7 +304,9 @@ func (c *clientStore) remove(hostname string) (found bool, err error) {
 	return true, c.writeLocked()
 }
 
-// writeLocked writes the file in place (not via rename) so ownership and ACLs are kept.
+// writeLocked writes the file in place (not via rename) so ownership and ACLs are kept. That is
+// not atomic, so the current content is first copied to <file>.bak, and the new content is
+// synced to disk before returning.
 func (c *clientStore) writeLocked() error {
 	var v any = orderedObject{keys: c.keys, vals: c.vals}
 	if c.isArray {
@@ -288,7 +316,28 @@ func (c *clientStore) writeLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.path, data, 0o640); err != nil {
+
+	// The backup is best effort: the folder may not be writable for the service user (create
+	// the .bak file once, owned by that user, to enable it).
+	if old, err := os.ReadFile(c.path); err == nil && len(bytes.TrimSpace(old)) > 0 {
+		if err := os.WriteFile(c.path+".bak", old, 0o600); err != nil {
+			log.Printf("Clients file backup failed (the file is still saved): %v", err)
+		}
+	}
+
+	f, err := os.OpenFile(c.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
+	if err != nil {
+		return fmt.Errorf("failed to write clients file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("failed to write clients file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("failed to sync clients file: %w", err)
+	}
+	if err := f.Close(); err != nil {
 		return fmt.Errorf("failed to write clients file: %w", err)
 	}
 	return nil

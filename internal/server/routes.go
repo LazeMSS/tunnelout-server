@@ -173,11 +173,12 @@ func (s *Server) handleClientsUpsert(w http.ResponseWriter, r *http.Request, p [
 		}
 	}
 
-	if err := s.clients.load(); err != nil {
+	var status int
+	var msg string
+	if err := s.clients.modify(func() { status, msg = s.clients.upsert(hostname, body) }); err != nil {
 		errorJSON(w, http.StatusInternalServerError, "Unable to read/parse the clients file")
 		return
 	}
-	status, msg := s.clients.upsert(hostname, body)
 	if status != http.StatusOK {
 		s.debugf("API clients add/update %s failed: %s", hostname, msg)
 		errorJSON(w, status, msg)
@@ -196,11 +197,12 @@ func (s *Server) handleClientsDelete(w http.ResponseWriter, r *http.Request, p [
 	if !s.apiAuth(w, r) {
 		return
 	}
-	if err := s.clients.load(); err != nil {
+	var found bool
+	var err error
+	if loadErr := s.clients.modify(func() { found, err = s.clients.remove(hostname) }); loadErr != nil {
 		errorJSON(w, http.StatusInternalServerError, "Unable to read/parse the clients file")
 		return
 	}
-	found, err := s.clients.remove(hostname)
 	if !found {
 		s.errorPage(w, r, http.StatusNotFound)
 		return

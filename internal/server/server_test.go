@@ -505,6 +505,53 @@ func TestDashboardAndClientsAPI(t *testing.T) {
 	}
 }
 
+// Concurrent changes from the dashboard/API must not overwrite each other, and the previous
+// version of the file is kept as .bak.
+func TestClientsConcurrentUpserts(t *testing.T) {
+	e := newTestEnv(t, nil)
+	const n = 20
+	var wg sync.WaitGroup
+	errs := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"secret":"KEY%02d"}`, i)
+			req, _ := http.NewRequest("POST", e.http.URL+fmt.Sprintf("/api/clients/host%02d", i), strings.NewReader(body))
+			req.Host = testDomain
+			req.Header.Set("X-Api-Key", testAPIKey)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errs <- err.Error()
+				return
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				errs <- fmt.Sprintf("host%02d: status %d", i, resp.StatusCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Error(msg)
+	}
+
+	data, err := os.ReadFile(e.clientsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		if !strings.Contains(string(data), fmt.Sprintf(`"KEY%02d"`, i)) {
+			t.Errorf("KEY%02d lost from the clients file", i)
+		}
+	}
+	if bak, err := os.ReadFile(e.clientsFile + ".bak"); err != nil || !strings.Contains(string(bak), testKey) {
+		t.Errorf("no usable backup: %v", err)
+	}
+}
+
 func TestLoginBlocking(t *testing.T) {
 	e := newTestEnv(t, nil)
 	h := map[string]string{"User-Agent": "tunnelout/1.0", "X-Client-Key": "WRONGKEY"}
